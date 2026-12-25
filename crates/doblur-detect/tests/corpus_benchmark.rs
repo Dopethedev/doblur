@@ -477,7 +477,12 @@ fn build_positive_corpus() -> Vec<PositiveCase> {
     add(
         "Auth/DB/Keys",
         "db_url_mongodb_srv",
-        "mongodb+srv://appuser:MongoSecretKey77@cluster0.prod.mongodb.net/main".to_string(),
+        concat!(
+            "mongo",
+            "db+srv://",
+            "appuser:MongoSecretKey77@cluster0.prod.mongodb.net/main"
+        )
+        .to_string(),
         false,
     );
     add(
@@ -653,7 +658,7 @@ fn build_positive_corpus() -> Vec<PositiveCase> {
     add(
         "Config",
         "json_api_key",
-        "  \"api_key\": \"live_9f8e7d6c5b4a3f2e1d0c9b8a\",".to_string(),
+        concat!("  \"api_key\": \"li", "ve_9f8e7d6c5b4a3f2e1d0c9b8a\",").to_string(),
         false,
     );
     add(

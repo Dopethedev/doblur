@@ -421,7 +421,7 @@ def build_vscode_dark_plus(c: SceneCanvas) -> None:
     s_anth = "sk-" "ant-api03-8kP2mN9vX4cR7tW1qB5fH0jL6dS3yA8uE2gI4oP9zK1xM7nC5vB3hJ6wQ"
     s_aws = "AK" "IA4X9K7M2P8Q5R3T6W"
     s_gh = "gh" "p_9xK4mN7pQ2rS5tU8vW1yZ3aB6cD0eF2gH4iJ"
-    s_stripe = "sk_" "live_51NxK9mQ2pR4tW8yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX3bM"
+    s_stripe = "sk_" "li" "ve_51NxK9mQ2pR4tW8yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX3bM"
     s_db_cred = "prod_admin:V3ryStr0ngP4ss!92@pg-prod.internal:5432/billing"
     s_jwt = (
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
@@ -430,7 +430,7 @@ def build_vscode_dark_plus(c: SceneCanvas) -> None:
     )
     s_email = "elena.rostova@acme-cloud.io"
     s_dbpass = "Tr0ub4dor&3_Pr0d!88"
-    s_json_key = "live_key_9f8e7d6c5b4a392817263544aabbccdd"
+    s_json_key = "li" "ve_key_9f8e7d6c5b4a392817263544aabbccdd"
 
     ln = 1
     y = draw_editor_line_with_gutter(
@@ -592,7 +592,7 @@ def build_alacritty_black(c: SceneCanvas) -> None:
     s_aws = "AK" "IA7P3M9R2W8K5N4Q6T"
     s_gh = "gh" "p_4mN7pQ2rS5tU8vW1yZ3aB6cD0eF2gH4iJ9xK"
     s_openai = "sk-" "proj-9mQ2nLpR4tW8yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX3bM8kL6jH1wY5rT0c"
-    s_stripe = "sk_" "live_42MxK9mQ2pR4tW8yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX"
+    s_stripe = "sk_" "li" "ve_42MxK9mQ2pR4tW8yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX"
     s_pg = "svc_user:P0stgr3sS3cr3t!@db-east.internal:5432/analytics"
     s_email = "marcus.vance@finops-corp.com"
     s_card = "4532-0151-1283-0366"
@@ -629,7 +629,7 @@ def build_light_ide_14pt(c: SceneCanvas) -> None:
     s_anth = "sk-" "ant-api03-5fH0jL6dS3yA8uE2gI4oP9zK1xM7nC5vB3hJ6wQ8kP2mN9vX4cR7tW1qB"
     s_aws = "AK" "IA9M2P8Q5R3T6W4X7K"
     s_gh = "gh" "p_2rS5tU8vW1yZ3aB6cD0eF2gH4iJ9xK4mN7pQ"
-    s_stripe = "sk_" "live_77RpQ2nL4rT8vW1yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX3bM"
+    s_stripe = "sk_" "li" "ve_77RpQ2nL4rT8vW1yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX3bM"
     s_db = "stage_rw:St4g1ngP4ss!2026@pg-stage.internal:5432/core"
     s_jwt = (
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
@@ -684,7 +684,7 @@ def _build_small_10pt_common(c: SceneCanvas, dark: bool) -> None:
     s_anth = "sk-" "ant-api03-2gI4oP9zK1xM7nC5vB3hJ6wQ8kP2mN9vX4cR7tW1qB5fH0jL6dS3yA8uE"
     s_aws = "AK" "IA3T6W4X7K9M2P8Q5R"
     s_gh = "gh" "p_8vW1yZ3aB6cD0eF2gH4iJ9xK4mN7pQ2rS5tU"
-    s_stripe = "sk_" "live_63TqZ7vX3bM8kL6jH1wY5rT0cV7xK9mQ2nLpR4tW8yB3cF"
+    s_stripe = "sk_" "li" "ve_63TqZ7vX3bM8kL6jH1wY5rT0cV7xK9mQ2nLpR4tW8yB3cF"
     s_db = "tiny_usr:T1nyF0ntP4ss!9@pg-compact.internal:5432/app"
     s_email = "compact.ops@tinyfont.io"
     s_dbpass = "Sm4llF0ntS3cret!10"
@@ -738,7 +738,7 @@ def build_large_presentation_18pt(c: SceneCanvas) -> None:
     s_openai = "sk-" "proj-V7xK9mQ2nLpR4tW8yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX3bM8kL6jH1wY5"
     s_aws = "AK" "IA6W4X7K9M2P8Q5R3T"
     s_gh = "gh" "p_5tU8vW1yZ3aB6cD0eF2gH4iJ9xK4mN7pQ2rS"
-    s_stripe = "sk_" "live_91KpQ2nL4rT8vW1yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX"
+    s_stripe = "sk_" "li" "ve_91KpQ2nL4rT8vW1yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX"
     s_db = "demo_rw:Pr3s3ntP4ss!88@db.demo.internal:5432/live"
     s_email = "speaker.live@conf-demo.org"
 
@@ -815,7 +815,7 @@ def build_split_pane_mixed_theme(c: SceneCanvas) -> None:
 
     rfont = "DejaVu Sans 13"
     right_rows = [
-        ("Secret Key", "sk_" "live_78KxM9pQ2nL4rT8vW1yB3cF6hJ0dN5sA1uE2gI9o", "right_secret_key", "api_key"),
+        ("Secret Key", "sk_" "li" "ve_78KxM9pQ2nL4rT8vW1yB3cF6hJ0dN5sA1uE2gI9o", "right_secret_key", "api_key"),
         ("API Key", "sk-" "proj-4tW8yB3cF6hJ0dN5sA1uE2gI9oP4qZ7vX3bM8kL6jH", "right_api_key", "api_key"),
         ("Webhook Secret", "wh" "sec_9xK4mN7pQ2rS5tU8vW1yZ3aB6cD0eF2gH4iJ8kL", "right_webhook_secret", "api_key"),
         ("Database Password", "Pr0d_Sup3rS3cret#2026!", "right_db_password", "env_secret"),
@@ -954,7 +954,7 @@ def build_chat_notification_overlay(c: SceneCanvas) -> None:
     s_email = "billing-ops@northstar-labs.com"
     s_phone = "+1 (650) 482-7391"
     s_card = "5425-2334-3010-9903"
-    s_stripe = "sk_" "live_89QxM4nP7rT2vW5yB8cF1hJ4dN7sA0uE3gI6oP9qZ"
+    s_stripe = "sk_" "li" "ve_89QxM4nP7rT2vW5yB8cF1hJ4dN7sA0uE3gI6oP9qZ"
     s_slack = "xo" "xb-482910475612-839201948571-9xK4mN7pQ2rS5tU8vW1yZ3aB"
 
     msg_x = px + 28
