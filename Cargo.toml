@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/doblur-core",
+    "crates/doblur-detect",
+    "crates/doblur-platform",
+    "crates/doblur-app",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Dopethedev/doblur"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[workspace.dependencies]
+# Internal crates
+doblur-core = { path = "crates/doblur-core" }
+doblur-detect = { path = "crates/doblur-detect" }
+doblur-platform = { path = "crates/doblur-platform" }
+
+# Core / concurrency / security
+crossbeam-channel = "0.5.15"
+zeroize = { version = "1.8", features = ["derive"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+# Detection / OCR / hashing
+regex = "1.11"
+aho-corasick = "1.1"
+ocrs = "0.14"
+rten = "0.28"
+sha2 = "0.10"
+hex = "0.4"
+directories = "6.0"
+ureq = "3.0"
+ort = "2.0.0-rc.15"
+
+# Imaging & platform
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+xcap = "0.11"
+virtualcam = "1.0"
+
+# App / CLI / GUI / hotkeys
+clap = { version = "4.5", features = ["derive"] }
+eframe = "0.31"
+global-hotkey = "0.7"

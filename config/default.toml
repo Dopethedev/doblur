@@ -1,0 +1,158 @@
+# doblur configuration file
+# Location: ~/.config/doblur/config.toml (Linux)
+#           ~/Library/Application Support/io.doblur.doblur/config.toml (macOS)
+#           %APPDATA%\doblur\doblur\config\config.toml (Windows)
+#
+# Security defaults:
+# - True Zero-Flash ring buffer (frame N never emitted until detection completes)
+# - Fail-closed shield on detector timeout/error
+# - Irreversible solid masking by default (blur/pixelate are opt-in only)
+# - 100% local, zero telemetry, zero network during live sessions
+
+active_profile = "dev"
+
+[pipeline]
+# Zero-flash ring buffer hold delay in milliseconds (recommended: 100-150 ms)
+buffer_delay_ms = 120
+# Hard per-frame detection deadline before fail-closed privacy shield engages
+# (1200 ms gives full-resolution 1x 1080p CPU OCR headroom on 2 threads while still failing closed quickly)
+detect_timeout_ms = 1200
+# Target capture & output frame rate
+target_fps = 30
+# Minimum interval between continuous-motion OCR scans in ms (abrupt cuts & idle wakeups scan immediately)
+ocr_min_interval_ms = 250
+# CPU threads allocated to local neural OCR (0 = all physical cores; 2 keeps CPU/RAM low for games & OBS)
+ocr_threads = 2
+# Safety padding added around every detected secret bounding box
+pad_x = 10
+pad_y = 6
+# Sticky box grace TTL in ms to prevent flicker while scrolling
+sticky_ttl_ms = 200
+# Sub-millisecond vertical scroll-offset tracking so masks glide with scrolling text at 60 FPS
+scroll_tracking = true
+# Fail-closed behavior: false = solid Privacy Shield, true = freeze last verified safe frame
+fail_closed_prefer_last_safe = false
+
+[mask]
+# Allowed styles: "solid_label" (default, irreversible), "solid" (irreversible),
+# "pixelate" (OPT-IN WARNING: vulnerable to Depix), "blur" (OPT-IN WARNING: vulnerable to AI deblur)
+style = "solid_label"
+label = "[REDACTED]"
+corner_radius = 6
+# RGBA dark pill color
+color = [18, 20, 28, 255]
+text_color = [156, 168, 190, 255]
+pixelate_block_size = 12
+blur_radius = 12
+
+[panic]
+# Global panic hotkey (Ctrl+Shift+P on Linux/Windows, Cmd+Shift+P on macOS)
+hotkey = "Ctrl+Shift+P"
+# Panic mode: "blackout" (solid Privacy Shield) or "freeze" (freeze last safe frame)
+mode = "blackout"
+
+[notification_mask]
+# Mask OS notification corner so incoming OTP/Slack/WhatsApp popups never leak mid-call
+enabled = false
+# Corner: "top_right", "top_left", "bottom_right", "bottom_left"
+corner = "top_right"
+width = 420
+height = 180
+
+[auto_arm]
+# Used by `doblur watch` — automatically arms Virtual Camera protection when a call/stream app launches
+enabled = true
+poll_interval_ms = 1500
+disarm_grace_secs = 5
+trigger_apps = [
+    "obs",
+    "zoom",
+    "discord",
+    "teams",
+    "google meet",
+    "meet.google.com",
+    "slack",
+    "loom",
+    "skype",
+    "webex",
+]
+
+[detection]
+detect_api_keys = true
+detect_env_secrets = true
+detect_jwts = true
+detect_db_urls = true
+detect_private_keys = true
+detect_emails = true
+detect_credit_cards = true
+detect_phones = true
+detect_ips = false
+ignore_localhost_ips = true
+detect_user_paths = false
+detect_crypto_wallets = true
+detect_high_entropy = true
+entropy_min_len = 20
+entropy_threshold = 4.2
+
+# Exact words, client names, or internal domains to always redact (case-insensitive)
+custom_blocklist = []
+
+# Custom regular expressions to redact
+custom_regexes = []
+
+# Permanent user-pinned static mask zones as `[x, y, width, height]` rectangles
+# (can also be drawn interactively via "Pin Mask" in the Live Preview window).
+pinned_regions = []
+
+# Instant <1ms blackout for windows whose title or process name matches any entry below
+sensitive_apps = [
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "keepass",
+    "apple passwords",
+    "passwords",
+    "keychain",
+    "authy",
+    "authenticator",
+    "ente auth",
+    "incognito",
+    "inprivate",
+    "private browsing",
+    "tor browser",
+]
+
+# Optional Safe-Apps Allowlist: when non-empty, EVERY visible window NOT matching at least one
+# entry below is automatically blacked out in < 1 ms (e.g. ["code", "alacritty", "firefox"]).
+# Sensitive apps above remain blocked even if an allowed browser opens a Private/Incognito window.
+allowed_apps = []
+
+# Built-in profiles (override with `--profile dev|streamer|strict|ai-agent`)
+[profiles.dev]
+detect_ips = false
+mask_notifications = false
+mask_style = "solid_label"
+buffer_delay_ms = 120
+
+[profiles.streamer]
+target_fps = 60
+detect_ips = true
+mask_notifications = true
+mask_style = "solid_label"
+buffer_delay_ms = 140
+
+[profiles.strict]
+detect_ips = true
+ignore_localhost_ips = false
+mask_notifications = true
+mask_style = "solid"
+buffer_delay_ms = 150
+pad_x = 14
+pad_y = 8
+entropy_threshold = 3.9
+
+[profiles.ai-agent]
+detect_ips = false
+mask_notifications = true
+mask_style = "solid"
+buffer_delay_ms = 100

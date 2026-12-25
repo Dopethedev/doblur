@@ -1,0 +1,18 @@
+[package]
+name = "doblur-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Platform-agnostic zero-flash redaction pipeline, dirty-tile diff engine, and renderer for doblur"
+
+[lints]
+workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,38 @@
+[package]
+name = "doblur-detect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "100% local multi-layer secret, PII, and OCR detection engine for doblur"
+
+[lints]
+workspace = true
+
+[features]
+default = ["ocr", "model-download"]
+ocr = ["dep:ocrs", "dep:rten"]
+model-download = ["dep:ureq"]
+onnx-pii = ["dep:ort"]
+gpu-ocr = ["dep:ort"]
+gpu-cuda = ["gpu-ocr", "ort/cuda"]
+gpu-coreml = ["gpu-ocr", "ort/coreml"]
+gpu-directml = ["gpu-ocr", "ort/directml"]
+
+[dependencies]
+aho-corasick.workspace = true
+directories.workspace = true
+doblur-core.workspace = true
+hex.workspace = true
+regex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+ocrs = { workspace = true, optional = true }
+rten = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }

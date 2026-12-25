@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            features: "gui,virtualcam"
+            bin: doblur
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            features: "gui"
+            bin: doblur
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: "gui,virtualcam"
+            bin: doblur.exe
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libpipewire-0.3-dev libclang-dev pkg-config libxdo-dev \
+            libgtk-3-dev libatk1.0-dev libgdk-pixbuf-2.0-dev libpango1.0-dev libcairo2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked -p doblur-app --target ${{ matrix.target }} --features "${{ matrix.features }}"
+
+      - name: Package archive & SHA-256 checksum (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
+          cp LICENSE-MIT LICENSE-APACHE README.md config/default.toml dist/
+          ARCHIVE="doblur-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          tar -czf "${ARCHIVE}" -C dist .
+          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+
+      - name: Package archive & SHA-256 checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" dist/
+          Copy-Item LICENSE-MIT, LICENSE-APACHE, README.md, config/default.toml dist/
+          $archive = "doblur-$($env:GITHUB_REF_NAME)-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath $archive
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: doblur-${{ matrix.target }}
+          path: |
+            doblur-*.tar.gz
+            doblur-*.tar.gz.sha256
+            doblur-*.zip
+            doblur-*.zip.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Consolidate SHA256SUMS
+        run: |
+          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

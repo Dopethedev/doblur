@@ -1,0 +1,47 @@
+[package]
+name = "doblur-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI, configuration, live preview GUI, doctor, and panic hotkey for doblur"
+
+[[bin]]
+name = "doblur"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:global-hotkey"]
+virtualcam = ["doblur-platform/virtualcam"]
+onnx-pii = ["doblur-detect/onnx-pii"]
+gpu-ocr = ["doblur-detect/gpu-ocr"]
+gpu-cuda = ["doblur-detect/gpu-cuda"]
+gpu-coreml = ["doblur-detect/gpu-coreml"]
+gpu-directml = ["doblur-detect/gpu-directml"]
+
+[dependencies]
+anyhow.workspace = true
+async-signal = "0.2"
+clap.workspace = true
+crossbeam-channel.workspace = true
+directories.workspace = true
+doblur-core.workspace = true
+doblur-detect.workspace = true
+doblur-platform.workspace = true
+futures-lite = "2"
+image.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+eframe = { workspace = true, optional = true }
+global-hotkey = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "4.4"
