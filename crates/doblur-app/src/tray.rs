@@ -24,6 +24,7 @@ pub enum TrayStatus {
     PanicOrShield = 3,
 }
 
+#[cfg(target_os = "linux")]
 impl TrayStatus {
     pub fn from_u8(v: u8) -> Self {
         match v {
@@ -83,12 +84,14 @@ impl TrayIndicator {
     /// Updates the tray icon state (lock-free fast path when state did not change).
     pub fn set_status(&self, next: TrayStatus) {
         let prev = self.status.swap(next as u8, Ordering::AcqRel);
+        #[cfg(target_os = "linux")]
         if prev != next as u8 {
-            #[cfg(target_os = "linux")]
             if let Some(ref tx) = self.notify_tx {
                 let _ = tx.try_send(next);
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prev;
     }
 }
 
