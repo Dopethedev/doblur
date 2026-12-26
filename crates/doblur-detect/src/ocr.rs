@@ -1,16 +1,32 @@
 use std::fmt;
+#[cfg(feature = "ocr")]
 use std::path::Path;
+#[cfg(feature = "ocr")]
+use std::sync::{Mutex, MutexGuard};
 
 use doblur_core::{Frame, Rect};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::DetectError;
+#[cfg(feature = "ocr")]
+use crate::models::{load_verified_model_bytes, OCR_DETECTION_MODEL, OCR_RECOGNITION_MODEL};
 
 /// A single OCR-recognized character with its bounding rectangle in full-frame coordinates.
 #[derive(Clone, Copy)]
 pub struct RecognizedChar {
     pub ch: char,
     pub rect: Rect,
+}
+
+impl Zeroize for RecognizedChar {
+    fn zeroize(&mut self) {
+        self.ch = '\0';
+        std::hint::black_box(&self.ch);
+        self.rect.x.zeroize();
+        self.rect.y.zeroize();
+        self.rect.width.zeroize();
+        self.rect.height.zeroize();
+    }
 }
 
 impl fmt::Debug for RecognizedChar {
@@ -22,13 +38,33 @@ impl fmt::Debug for RecognizedChar {
     }
 }
 
-/// A recognized line of text whose string buffer is zeroized on drop.
+/// A recognized line of text whose string buffer and character array are zeroized on drop.
 ///
 /// The `Debug` implementation intentionally omits the recognized text string.
 pub struct RecognizedLine {
     text: Zeroizing<String>,
     pub chars: Vec<RecognizedChar>,
     pub line_rect: Rect,
+}
+
+impl RecognizedLine {
+    /// Zeroizes all recognized characters and bounding coordinates in place.
+    /// Called automatically on [`Drop`].
+    pub(crate) fn zeroize_chars(&mut self) {
+        for rc in &mut self.chars {
+            rc.zeroize();
+        }
+        self.line_rect.x.zeroize();
+        self.line_rect.y.zeroize();
+        self.line_rect.width.zeroize();
+        self.line_rect.height.zeroize();
+    }
+}
+
+impl Drop for RecognizedLine {
+    fn drop(&mut self) {
+        self.zeroize_chars();
+    }
 }
 
 impl fmt::Debug for RecognizedLine {
@@ -120,10 +156,15 @@ pub trait OcrBackend: Send + Sync {
     fn name(&self) -> &str;
 }
 
+/// Maximum retained capacity of the reusable RGB tile scratch buffer (6 MiB).
+#[cfg(feature = "ocr")]
+const MAX_RGB_SCRATCH_BYTES: usize = 6 * 1024 * 1024;
+
 /// Pure-Rust neural OCR backend powered by `ocrs` + `rten` running 100% locally on-device.
 #[cfg(feature = "ocr")]
 pub struct OcrsBackend {
     engine: ocrs::OcrEngine,
+    rgb_scratch: Mutex<Zeroizing<Vec<u8>>>,
 }
 
 #[cfg(feature = "ocr")]
@@ -135,6 +176,38 @@ impl fmt::Debug for OcrsBackend {
 
 #[cfg(feature = "ocr")]
 impl OcrsBackend {
+    /// Loads and cryptographically verifies `text-detection.onnx` and `text-recognition.onnx`
+    /// from `models_dir` in a single TOCTOU-free read, constructing `rten::Model` directly from
+    /// the verified in-memory bytes.
+    pub fn from_model_dir_verified(models_dir: &Path) -> Result<Self, DetectError> {
+        let det_bytes = load_verified_model_bytes(&OCR_DETECTION_MODEL, models_dir)?;
+        let rec_bytes = load_verified_model_bytes(&OCR_RECOGNITION_MODEL, models_dir)?;
+        Self::load_from_bytes(det_bytes, rec_bytes)
+    }
+
+    /// Loads `ocrs` detection and recognition models directly from verified in-memory bytes.
+    pub fn load_from_bytes(
+        detection_model_bytes: Vec<u8>,
+        recognition_model_bytes: Vec<u8>,
+    ) -> Result<Self, DetectError> {
+        let detection_model = rten::Model::load(detection_model_bytes)
+            .map_err(|e| DetectError::Ocr(format!("failed to load detection model: {e}")))?;
+        let recognition_model = rten::Model::load(recognition_model_bytes)
+            .map_err(|e| DetectError::Ocr(format!("failed to load recognition model: {e}")))?;
+
+        let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
+            detection_model: Some(detection_model),
+            recognition_model: Some(recognition_model),
+            ..Default::default()
+        })
+        .map_err(|e| DetectError::Ocr(format!("failed to initialize ocrs engine: {e}")))?;
+
+        Ok(Self {
+            engine,
+            rgb_scratch: Mutex::new(Zeroizing::new(Vec::new())),
+        })
+    }
+
     /// Loads `ocrs` detection and recognition `.onnx` models from disk.
     pub fn load_from_files(
         detection_model_path: &Path,
@@ -163,7 +236,10 @@ impl OcrsBackend {
         })
         .map_err(|e| DetectError::Ocr(format!("failed to initialize ocrs engine: {e}")))?;
 
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            rgb_scratch: Mutex::new(Zeroizing::new(Vec::new())),
+        })
     }
 }
 
@@ -187,12 +263,33 @@ pub(crate) const fn select_ocrs_downscale(width: u32, height: u32) -> u32 {
 /// orange, Dracula green/pink/cyan, Alacritty red/blue/gray) against dark backgrounds.
 ///
 /// Leaves light-mode tiles (`p50 >= 115`) untouched. Performs zero heap allocations.
-/// Returns `true` if dark-mode inversion was applied.
+///
+/// Returns `true` (`has_text_contrast`) when the tile has enough luminance contrast (`>= 12`) to
+/// potentially contain readable text; returns `false` for flat/uniform tiles so neural OCR can
+/// skip DBNet + CRNN inference immediately (`< 0.05 ms`).
 #[cfg_attr(not(any(feature = "ocr", feature = "gpu-ocr")), allow(dead_code))]
 pub(crate) fn normalize_dark_mode_tile(rgb: &mut [u8]) -> bool {
     let pixel_count = rgb.len() / 3;
     if pixel_count == 0 {
         return false;
+    }
+
+    // Fast strided min/max contrast check (~0.03 ms on a 1000x640 tile) so even a single
+    // sparse line of text is never falsely skipped while completely uniform tiles exit immediately.
+    let contrast_step = if pixel_count > 16_384 { 4 } else { 1 };
+    let mut min_v = u8::MAX;
+    let mut max_v = 0u8;
+    let mut c_idx = 0usize;
+    while c_idx < pixel_count {
+        let off = c_idx * 3;
+        let v = rgb[off].max(rgb[off + 1]).max(rgb[off + 2]);
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+        c_idx += contrast_step;
     }
 
     let target_samples = pixel_count.min(1024);
@@ -202,7 +299,14 @@ pub(crate) fn normalize_dark_mode_tile(rgb: &mut [u8]) -> bool {
     let mut idx = 0usize;
     while idx < pixel_count && count < target_samples {
         let off = idx * 3;
-        samples[count] = rgb[off].max(rgb[off + 1]).max(rgb[off + 2]);
+        let v = rgb[off].max(rgb[off + 1]).max(rgb[off + 2]);
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+        samples[count] = v;
         count += 1;
         idx += step;
     }
@@ -213,8 +317,13 @@ pub(crate) fn normalize_dark_mode_tile(rgb: &mut [u8]) -> bool {
     let p50 = slice[count / 2];
     let p99 = slice[(count.saturating_mul(99)) / 100];
 
-    if p50 >= 115 {
+    let has_text_contrast = p99.saturating_sub(p25) >= 12 || max_v.saturating_sub(min_v) >= 12;
+    if !has_text_contrast {
         return false;
+    }
+
+    if p50 >= 115 {
+        return true;
     }
 
     let bg = p25;
@@ -242,33 +351,52 @@ pub(crate) const OCRS_TILE_OVERLAP: u32 = 120;
 #[cfg_attr(not(any(feature = "ocr", feature = "gpu-ocr")), allow(dead_code))]
 pub(crate) const OCRS_VERT_OVERLAP: u32 = 80;
 
-/// Extracts a tile from `frame` as tightly packed RGB bytes (applying 2x2 box-filter downscaling
-/// when `downscale > 1`) and applies adaptive dark-mode contrast inversion.
+/// Extracts a tile from `frame` as tightly packed RGB bytes into `out` (applying 2x2 box-filter
+/// downscaling when `downscale > 1`) and applies adaptive dark-mode contrast inversion.
+///
+/// Returns `(dst_w, dst_h, has_text_contrast)`.
 #[cfg_attr(not(any(feature = "ocr", feature = "gpu-ocr")), allow(dead_code))]
-pub(crate) fn extract_normalized_tile_rgb(
+pub(crate) fn extract_normalized_tile_rgb_into(
     frame: &Frame,
     tile: Rect,
     downscale: u32,
-) -> (Zeroizing<Vec<u8>>, u32, u32) {
+    out: &mut Vec<u8>,
+) -> (u32, u32, bool) {
     let dst_w = (tile.width / downscale).max(1);
     let dst_h = (tile.height / downscale).max(1);
+    let needed = (dst_w as usize)
+        .saturating_mul(dst_h as usize)
+        .saturating_mul(3);
 
-    let mut rgb = Zeroizing::new(Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3));
+    out.clear();
+    if out.capacity() < needed {
+        out.reserve(needed - out.len());
+    }
+
     let x0 = tile.x as u32;
     let y0 = tile.y as u32;
 
     if downscale == 1 {
         let data = frame.as_slice();
         let stride = frame.stride();
+        let row_x_off = (x0 as usize).saturating_mul(4);
+        let row_bytes = (dst_w as usize).saturating_mul(4);
         for dy in 0..dst_h {
-            let row_start = ((y0 + dy) as usize).saturating_mul(stride);
-            for dx in 0..dst_w {
-                let idx = row_start.saturating_add(((x0 + dx) as usize).saturating_mul(4));
-                if let Some(px) = data.get(idx..idx + 3) {
-                    rgb.extend_from_slice(px);
-                } else {
-                    rgb.extend_from_slice(&[0, 0, 0]);
+            let row_start = ((y0 + dy) as usize)
+                .saturating_mul(stride)
+                .saturating_add(row_x_off);
+            let row_end = row_start.saturating_add(row_bytes);
+            if let Some(row) = data.get(row_start..row_end) {
+                for px in row.as_chunks::<4>().0 {
+                    out.push(px[0]);
+                    out.push(px[1]);
+                    out.push(px[2]);
                 }
+            } else {
+                out.resize(
+                    out.len().saturating_add((dst_w as usize).saturating_mul(3)),
+                    0,
+                );
             }
         }
     } else {
@@ -287,18 +415,49 @@ pub(crate) fn extract_normalized_tile_rgb(
                         acc[2] += u32::from(px[2]);
                     }
                 }
-                rgb.push((acc[0] / samples) as u8);
-                rgb.push((acc[1] / samples) as u8);
-                rgb.push((acc[2] / samples) as u8);
+                out.push((acc[0] / samples) as u8);
+                out.push((acc[1] / samples) as u8);
+                out.push((acc[2] / samples) as u8);
             }
         }
     }
 
     // Adaptive dark-mode polarity & contrast normalization: converts dark-theme tiles into
     // crisp black-on-white text while preserving colored syntax highlighting.
-    normalize_dark_mode_tile(&mut rgb);
+    let has_text_contrast = normalize_dark_mode_tile(out);
 
-    (rgb, dst_w, dst_h)
+    (dst_w, dst_h, has_text_contrast)
+}
+
+/// Extracts a tile from `frame` as a freshly allocated zeroizing RGB buffer.
+///
+/// Returns `(rgb, dst_w, dst_h, has_text_contrast)`.
+#[cfg_attr(not(feature = "gpu-ocr"), allow(dead_code))]
+pub(crate) fn extract_normalized_tile_rgb(
+    frame: &Frame,
+    tile: Rect,
+    downscale: u32,
+) -> (Zeroizing<Vec<u8>>, u32, u32, bool) {
+    let mut rgb = Zeroizing::new(Vec::new());
+    let (dst_w, dst_h, has_text_contrast) =
+        extract_normalized_tile_rgb_into(frame, tile, downscale, &mut rgb);
+    (rgb, dst_w, dst_h, has_text_contrast)
+}
+
+#[cfg(feature = "ocr")]
+struct ScratchGuard<'a> {
+    buf: MutexGuard<'a, Zeroizing<Vec<u8>>>,
+}
+
+#[cfg(feature = "ocr")]
+impl Drop for ScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.buf.as_mut_slice().zeroize();
+        self.buf.clear();
+        if self.buf.capacity() > MAX_RGB_SCRATCH_BYTES {
+            self.buf.shrink_to(MAX_RGB_SCRATCH_BYTES);
+        }
+    }
 }
 
 #[cfg(feature = "ocr")]
@@ -313,14 +472,26 @@ impl OcrsBackend {
 
         let src_w = tile.width;
         let src_h = tile.height;
-        let (rgb, dst_w, dst_h) = extract_normalized_tile_rgb(frame, tile, downscale);
 
-        let img_source = ocrs::ImageSource::from_bytes(&rgb, (dst_w, dst_h))
-            .map_err(|e| DetectError::Ocr(format!("invalid image source: {e}")))?;
-        let ocr_input = self
-            .engine
-            .prepare_input(img_source)
-            .map_err(|e| DetectError::Ocr(format!("failed to prepare OCR input: {e}")))?;
+        let ocr_input = {
+            let mut scratch = ScratchGuard {
+                buf: self
+                    .rgb_scratch
+                    .lock()
+                    .map_err(|_| DetectError::Ocr("rgb_scratch mutex poisoned".to_string()))?,
+            };
+            let (dst_w, dst_h, has_text_contrast) =
+                extract_normalized_tile_rgb_into(frame, tile, downscale, &mut scratch.buf);
+            if !has_text_contrast {
+                return Ok(Vec::new());
+            }
+
+            let img_source = ocrs::ImageSource::from_bytes(&scratch.buf, (dst_w, dst_h))
+                .map_err(|e| DetectError::Ocr(format!("invalid image source: {e}")))?;
+            self.engine
+                .prepare_input(img_source)
+                .map_err(|e| DetectError::Ocr(format!("failed to prepare OCR input: {e}")))?
+        };
 
         let word_rects = self
             .engine

@@ -1646,12 +1646,10 @@ fn corpus_benchmark_report() {
     let negatives = build_negative_corpus();
 
     // 1. Strict Benchmark Mode (`detect_user_paths`, `detect_crypto_wallets`, `detect_ips` = true)
-    let strict_cfg = SecretRuleConfig {
-        detect_user_paths: true,
-        detect_crypto_wallets: true,
-        detect_ips: true,
-        ..SecretRuleConfig::default()
-    };
+    let mut strict_cfg = SecretRuleConfig::default();
+    strict_cfg.detect_user_paths = true;
+    strict_cfg.detect_crypto_wallets = true;
+    strict_cfg.detect_ips = true;
     let strict_clf = SecretClassifier::new(strict_cfg).unwrap();
     let strict_summary = evaluate(&strict_clf, &positives, &negatives, true);
     print_report(

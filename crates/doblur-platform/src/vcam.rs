@@ -138,11 +138,14 @@ pub(crate) fn rgba_to_yuyv(
 #[cfg(all(feature = "virtualcam", target_os = "linux"))]
 mod linux_v4l2 {
     use std::ffi::c_void;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, File};
+    use std::hash::{Hash, Hasher};
     use std::io::{self, Write};
+    use std::os::unix::fs::FileTypeExt;
     use std::path::Path;
 
     use doblur_core::OutputFrame;
+    use rustix::fs::{Mode, OFlags};
     use tracing::info;
     use zeroize::Zeroize;
 
@@ -328,6 +331,32 @@ mod linux_v4l2 {
         }
     }
 
+    /// Opens a direct `/dev/video*` character device with `O_RDWR | O_NOFOLLOW | O_CLOEXEC`
+    /// (plus `O_NONBLOCK` when probing), rejecting symlinks, regular files, directories, and FIFOs.
+    pub(super) fn open_v4l2_char_device(path: &str, nonblock: bool) -> io::Result<File> {
+        let meta = fs::symlink_metadata(path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() || !ft.is_char_device() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{path}` is not a direct V4L2 character device"),
+            ));
+        }
+        let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if nonblock {
+            flags |= OFlags::NONBLOCK;
+        }
+        let fd = rustix::fs::open(path, flags, Mode::empty()).map_err(io::Error::from)?;
+        let file = File::from(fd);
+        if !file.metadata()?.file_type().is_char_device() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("opened descriptor for `{path}` is not a character device"),
+            ));
+        }
+        Ok(file)
+    }
+
     /// Discovers writable `v4l2loopback` output devices under `/dev/video*` sorted by device index.
     pub(crate) fn discover_v4l2_loopback_devices() -> Vec<(String, String)> {
         let Ok(entries) = fs::read_dir("/dev") else {
@@ -347,7 +376,7 @@ mod linux_v4l2 {
 
         let mut found = Vec::new();
         for (_, path) in candidates {
-            let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+            let Ok(file) = open_v4l2_char_device(&path, true) else {
                 continue;
             };
             let Ok(cap) = v4l2_querycap(&file) else {
@@ -362,22 +391,82 @@ mod linux_v4l2 {
         found
     }
 
-    fn resolve_device_path(device: Option<&str>) -> String {
+    /// Validates an explicit V4L2 device specifier, permitting only numeric shorthand (`"10"`)
+    /// or canonical `/dev/video<digits>` paths.
+    pub(super) fn validate_device_path(dev: &str) -> Result<String, PlatformError> {
+        let trimmed = dev.trim();
+        if !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && trimmed.parse::<u32>().is_ok()
+        {
+            return Ok(format!("/dev/video{trimmed}"));
+        }
+        if let Some(suffix) = trimmed.strip_prefix("/dev/video") {
+            if !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+                && suffix.parse::<u32>().is_ok()
+            {
+                return Ok(trimmed.to_string());
+            }
+        }
+        Err(PlatformError::VirtualCamUnavailable {
+            message: format!(
+                "invalid V4L2 device `{trimmed}`: only numeric index (e.g. `10`) or canonical `/dev/video<N>` paths are allowed"
+            ),
+            setup_hint: virtual_cam_setup_hint(),
+        })
+    }
+
+    pub(super) fn resolve_device_path(device: Option<&str>) -> Result<String, PlatformError> {
         if let Some(dev) = device {
-            let trimmed = dev.trim();
-            if !trimmed.is_empty() {
-                if trimmed.chars().all(|c| c.is_ascii_digit()) {
-                    return format!("/dev/video{trimmed}");
-                }
-                return trimmed.to_string();
+            if !dev.trim().is_empty() {
+                return validate_device_path(dev);
             }
         }
 
         if let Some((path, _)) = discover_v4l2_loopback_devices().into_iter().next() {
-            return path;
+            return Ok(path);
         }
 
-        "/dev/video10".to_string()
+        Ok("/dev/video10".to_string())
+    }
+
+    struct Fnv1aHasher(u64);
+
+    impl Fnv1aHasher {
+        const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0100_0000_01b3;
+
+        fn new() -> Self {
+            Self(Self::OFFSET_BASIS)
+        }
+    }
+
+    impl Hasher for Fnv1aHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(Self::PRIME);
+            }
+        }
+    }
+
+    /// Fast FNV-1a fingerprint over redaction boxes and security state flags.
+    fn boxes_fingerprint(output: &OutputFrame) -> u64 {
+        let mut h = Fnv1aHasher::new();
+        output.metadata.redaction_count.hash(&mut h);
+        output.metadata.fail_closed.hash(&mut h);
+        output.metadata.panic_active.hash(&mut h);
+        output.boxes.len().hash(&mut h);
+        for bx in &output.boxes {
+            bx.rect.hash(&mut h);
+            bx.category.hash(&mut h);
+        }
+        h.finish()
     }
 
     /// Native Linux V4L2 `YUYV` (4:2:2) virtual camera writer for `v4l2loopback`.
@@ -391,6 +480,10 @@ mod linux_v4l2 {
         width: u32,
         height: u32,
         yuyv_scratch: Vec<u8>,
+        last_render_epoch: Option<(u64, u32, u32)>,
+        last_frame_sig: Option<(u32, u32, u64, bool, bool)>,
+        #[cfg(test)]
+        encode_count: u64,
     }
 
     impl std::fmt::Debug for LinuxV4l2YuyvSink {
@@ -421,20 +514,27 @@ mod linux_v4l2 {
                 });
             }
 
-            let path = resolve_device_path(device);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|err| PlatformError::VirtualCamUnavailable {
+            let path = resolve_device_path(device)?;
+            let file = open_v4l2_char_device(&path, false).map_err(|err| {
+                PlatformError::VirtualCamUnavailable {
                     message: format!("failed to open V4L2 device `{path}`: {err}"),
                     setup_hint: virtual_cam_setup_hint(),
-                })?;
+                }
+            })?;
 
             let cap = v4l2_querycap(&file).map_err(|err| PlatformError::VirtualCamUnavailable {
                 message: format!("VIDIOC_QUERYCAP failed on `{path}`: {err}"),
                 setup_hint: virtual_cam_setup_hint(),
             })?;
+            if !is_v4l2_loopback_driver(&cap) {
+                return Err(PlatformError::VirtualCamUnavailable {
+                    message: format!(
+                        "refusing to write to non-loopback V4L2 device `{path}` (driver `{}`): only `v4l2loopback` virtual camera devices are permitted",
+                        c_bytes_to_string(&cap.driver)
+                    ),
+                    setup_hint: virtual_cam_setup_hint(),
+                });
+            }
             if effective_caps(&cap) & V4L2_CAP_VIDEO_OUTPUT == 0 {
                 return Err(PlatformError::VirtualCamUnavailable {
                     message: format!(
@@ -550,12 +650,18 @@ mod linux_v4l2 {
                 width: negotiated.width,
                 height: negotiated.height,
                 yuyv_scratch: vec![0u8; frame_bytes],
+                last_render_epoch: None,
+                last_frame_sig: None,
+                #[cfg(test)]
+                encode_count: 0,
             })
         }
 
         pub(super) fn send_frame(&mut self, output: &OutputFrame) -> Result<(), PlatformError> {
-            let src_w = output.frame.width() as usize;
-            let src_h = output.frame.height() as usize;
+            let src_w_u32 = output.frame.width();
+            let src_h_u32 = output.frame.height();
+            let src_w = src_w_u32 as usize;
+            let src_h = src_h_u32 as usize;
             let expected_rgba = src_w.saturating_mul(src_h).saturating_mul(4);
             let raw = output.frame.as_slice();
             if raw.len() < expected_rgba {
@@ -571,19 +677,54 @@ mod linux_v4l2 {
             let dst_w = self.width as usize;
             let dst_h = self.height as usize;
             let needed = dst_w.saturating_mul(dst_h).saturating_mul(2);
-            if self.yuyv_scratch.len() != needed {
-                self.yuyv_scratch.as_mut_slice().zeroize();
-                self.yuyv_scratch.resize(needed, 0);
-            }
 
-            rgba_to_yuyv(
-                &raw[..expected_rgba],
-                src_w,
-                src_h,
-                dst_w,
-                dst_h,
-                &mut self.yuyv_scratch,
-            );
+            let (can_reuse_cached, fallback_sig) = if output.metadata.render_epoch != 0 {
+                let hit = self.last_render_epoch
+                    == Some((output.metadata.render_epoch, src_w_u32, src_h_u32))
+                    && self.yuyv_scratch.len() == needed;
+                (hit, None)
+            } else {
+                let sig = (
+                    src_w_u32,
+                    src_h_u32,
+                    boxes_fingerprint(output),
+                    output.metadata.panic_active,
+                    output.metadata.fail_closed,
+                );
+                let hit = output.metadata.dirty_tiles == 0
+                    && self.last_render_epoch.is_none()
+                    && self.last_frame_sig == Some(sig)
+                    && self.yuyv_scratch.len() == needed;
+                (hit, Some(sig))
+            };
+
+            if !can_reuse_cached {
+                if self.yuyv_scratch.len() != needed {
+                    self.yuyv_scratch.as_mut_slice().zeroize();
+                    self.yuyv_scratch.resize(needed, 0);
+                }
+
+                rgba_to_yuyv(
+                    &raw[..expected_rgba],
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    &mut self.yuyv_scratch,
+                );
+                if output.metadata.render_epoch != 0 {
+                    self.last_render_epoch =
+                        Some((output.metadata.render_epoch, src_w_u32, src_h_u32));
+                    self.last_frame_sig = None;
+                } else {
+                    self.last_render_epoch = None;
+                    self.last_frame_sig = fallback_sig;
+                }
+                #[cfg(test)]
+                {
+                    self.encode_count += 1;
+                }
+            }
 
             self.file
                 .write_all(&self.yuyv_scratch)
@@ -599,6 +740,8 @@ mod linux_v4l2 {
 
         pub(super) fn zeroize_scratch(&mut self) {
             self.yuyv_scratch.as_mut_slice().zeroize();
+            self.last_render_epoch = None;
+            self.last_frame_sig = None;
         }
 
         #[cfg(test)]
@@ -611,7 +754,15 @@ mod linux_v4l2 {
                 width: even_w,
                 height,
                 yuyv_scratch: vec![0u8; frame_bytes],
+                last_render_epoch: None,
+                last_frame_sig: None,
+                encode_count: 0,
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn encode_count(&self) -> u64 {
+            self.encode_count
         }
 
         #[cfg(test)]
@@ -1000,6 +1151,157 @@ mod tests {
         sink.zeroize_scratch();
         assert!(sink.scratch_bytes().iter().all(|&b| b == 0));
         drop(sink);
+    }
+
+    #[cfg(all(feature = "virtualcam", target_os = "linux"))]
+    #[test]
+    fn linux_v4l2_device_path_validation_rejects_unsafe_paths() {
+        assert_eq!(
+            linux_v4l2::validate_device_path("10").unwrap(),
+            "/dev/video10"
+        );
+        assert_eq!(
+            linux_v4l2::validate_device_path(" 0 ").unwrap(),
+            "/dev/video0"
+        );
+        assert_eq!(
+            linux_v4l2::validate_device_path("/dev/video10").unwrap(),
+            "/dev/video10"
+        );
+
+        for bad in [
+            "/etc/passwd",
+            "/dev/video10/../null",
+            "/tmp/fake",
+            "/dev/null",
+            "/dev/video",
+            "/dev/video10/",
+            "../dev/video10",
+            "-1",
+            "video10",
+        ] {
+            assert!(
+                linux_v4l2::validate_device_path(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // Regular files must also be rejected by open_v4l2_char_device.
+        assert!(linux_v4l2::open_v4l2_char_device("/etc/passwd", true).is_err());
+    }
+
+    #[cfg(all(feature = "virtualcam", target_os = "linux"))]
+    #[test]
+    fn linux_v4l2_static_frame_yuyv_cache_hits_and_invalidates_safely() {
+        use std::fs::OpenOptions;
+
+        use doblur_core::{
+            DetectionCategory, DetectionSource, Frame, OutputFrame, Rect, RedactionBox,
+            RedactionMetadata,
+        };
+
+        let dev_null = OpenOptions::new().write(true).open("/dev/null").unwrap();
+        let mut sink = linux_v4l2::LinuxV4l2YuyvSink::from_file_for_test(dev_null, 8, 4);
+
+        let make_output = |r: u8,
+                           dirty_tiles: usize,
+                           render_epoch: u64,
+                           boxes: Vec<RedactionBox>,
+                           panic_active: bool,
+                           fail_closed: bool|
+         -> OutputFrame {
+            let mut frame = Frame::new_blank(8, 4, 1).unwrap();
+            for px in frame.as_mut_slice().as_chunks_mut::<4>().0 {
+                *px = [r, 128, 64, 255];
+            }
+            OutputFrame {
+                frame,
+                metadata: RedactionMetadata {
+                    frame_id: 1,
+                    redaction_count: boxes.len(),
+                    dirty_tiles,
+                    panic_active,
+                    fail_closed,
+                    render_epoch,
+                    ..RedactionMetadata::default()
+                },
+                boxes,
+            }
+        };
+
+        let box_a = RedactionBox::new(
+            Rect::new(0, 0, 4, 2),
+            DetectionCategory::ApiKey,
+            0.99,
+            DetectionSource::PatternOcr,
+        );
+        let box_b = RedactionBox::new(
+            Rect::new(2, 0, 4, 2),
+            DetectionCategory::Jwt,
+            0.99,
+            DetectionSource::PatternOcr,
+        );
+
+        // 1. Standalone render_epoch == 0: initial frame always encodes.
+        let out1 = make_output(200, 1, 0, vec![box_a.clone()], false, false);
+        sink.send_frame(&out1).unwrap();
+        assert_eq!(sink.encode_count(), 1);
+        let cached_snapshot = sink.scratch_bytes().to_vec();
+
+        // 2. Identical static frame (render_epoch == 0, dirty_tiles == 0, same sig) -> cache hit.
+        let out2 = make_output(200, 0, 0, vec![box_a.clone()], false, false);
+        sink.send_frame(&out2).unwrap();
+        assert_eq!(sink.encode_count(), 1);
+        assert_eq!(sink.scratch_bytes(), cached_snapshot.as_slice());
+
+        // 3. dirty_tiles > 0 -> cache invalidated, re-encodes.
+        let out3 = make_output(40, 2, 0, vec![box_a.clone()], false, false);
+        sink.send_frame(&out3).unwrap();
+        assert_eq!(sink.encode_count(), 2);
+        assert_ne!(sink.scratch_bytes(), cached_snapshot.as_slice());
+
+        // 4. Boxes changed even with dirty_tiles == 0 -> cache invalidated, re-encodes.
+        let out4 = make_output(40, 0, 0, vec![box_b.clone()], false, false);
+        sink.send_frame(&out4).unwrap();
+        assert_eq!(sink.encode_count(), 3);
+
+        // 5. panic_active toggled even with dirty_tiles == 0 -> cache invalidated, re-encodes.
+        let out5 = make_output(0, 0, 0, vec![box_b.clone()], true, false);
+        sink.send_frame(&out5).unwrap();
+        assert_eq!(sink.encode_count(), 4);
+
+        // 6. fail_closed toggled even with dirty_tiles == 0 -> cache invalidated, re-encodes.
+        let out6 = make_output(0, 0, 0, vec![box_b.clone()], true, true);
+        sink.send_frame(&out6).unwrap();
+        assert_eq!(sink.encode_count(), 5);
+
+        // 7. Non-zero render_epoch: encodes on first arrival, caches on identical epoch, and
+        //    re-encodes immediately whenever render_epoch bumps (even if dirty_tiles == 0 and
+        //    boxes/flags are unchanged, e.g. FreezeSafeFrame -> Blackout or live MaskStyle switch).
+        let ep1 = make_output(120, 0, 10, vec![box_b.clone()], true, false);
+        sink.send_frame(&ep1).unwrap();
+        assert_eq!(sink.encode_count(), 6);
+        let ep1_snapshot = sink.scratch_bytes().to_vec();
+
+        let ep1_repeat = make_output(120, 0, 10, vec![box_b.clone()], true, false);
+        sink.send_frame(&ep1_repeat).unwrap();
+        assert_eq!(sink.encode_count(), 6);
+        assert_eq!(sink.scratch_bytes(), ep1_snapshot.as_slice());
+
+        let ep2 = make_output(10, 0, 11, vec![box_b.clone()], true, false);
+        sink.send_frame(&ep2).unwrap();
+        assert_eq!(sink.encode_count(), 7);
+        assert_ne!(sink.scratch_bytes(), ep1_snapshot.as_slice());
+
+        // 8. zeroize_scratch clears last_render_epoch so the same epoch re-encodes cleanly.
+        sink.zeroize_scratch();
+        sink.send_frame(&ep2).unwrap();
+        assert_eq!(sink.encode_count(), 8);
+
+        // 9. Transition back to render_epoch == 0 never falsely hits a cached epoch.
+        let ep0_again = make_output(10, 0, 0, vec![box_b], true, false);
+        sink.send_frame(&ep0_again).unwrap();
+        assert_eq!(sink.encode_count(), 9);
     }
 
     /// Live hardware verification test against `/dev/video10`.

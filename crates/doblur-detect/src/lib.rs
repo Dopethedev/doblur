@@ -14,9 +14,9 @@ pub use gpu_ocr::{gpu_ocr_compiled, GpuProviderKind, OrtGpuOcrBackend};
 #[cfg(feature = "model-download")]
 pub use models::download_all_models;
 pub use models::{
-    compute_file_sha256, default_models_dir, verify_all_models, verify_model, ModelCheckResult,
-    ModelSpec, ModelVerificationState, DEFAULT_OCR_MODELS, OCR_DETECTION_MODEL,
-    OCR_RECOGNITION_MODEL,
+    compute_file_sha256, default_models_dir, load_verified_model_bytes, verify_all_models,
+    verify_model, ModelCheckResult, ModelSpec, ModelVerificationState, DEFAULT_OCR_MODELS,
+    OCR_DETECTION_MODEL, OCR_RECOGNITION_MODEL,
 };
 #[cfg(feature = "ocr")]
 pub use ocr::OcrsBackend;
@@ -25,6 +25,7 @@ pub use ocr::{
 };
 pub use patterns::{
     is_valid_credit_card, shannon_entropy, SecretClassifier, SecretRuleConfig, TextSpanMatch,
+    MAX_CUSTOM_BLOCKLIST, MAX_CUSTOM_REGEXES, MAX_CUSTOM_REGEX_LEN,
 };
 pub use vision::{VisionPiiConfig, VisionPiiDetector};
 
@@ -104,11 +105,9 @@ mod tests {
 
     #[test]
     fn detects_emails_luhn_credit_cards_high_entropy_and_custom_blocklist() {
-        let cfg = SecretRuleConfig {
-            custom_blocklist: vec!["ProjectOrion".to_string(), "acme-internal.corp".to_string()],
-            custom_regexes: vec![r"\bCUST-\d{6}\b".to_string()],
-            ..SecretRuleConfig::default()
-        };
+        let mut cfg = SecretRuleConfig::default();
+        cfg.custom_blocklist = vec!["ProjectOrion".to_string(), "acme-internal.corp".to_string()];
+        cfg.custom_regexes = vec![r"\bCUST-\d{6}\b".to_string()];
         let clf = SecretClassifier::new(cfg).unwrap();
 
         // Email
@@ -146,11 +145,9 @@ mod tests {
 
     #[test]
     fn detects_user_paths_http_cookies_and_crypto_wallets() {
-        let cfg = SecretRuleConfig {
-            detect_user_paths: true,
-            detect_crypto_wallets: true,
-            ..SecretRuleConfig::default()
-        };
+        let mut cfg = SecretRuleConfig::default();
+        cfg.detect_user_paths = true;
+        cfg.detect_crypto_wallets = true;
         let clf = SecretClassifier::new(cfg).unwrap();
 
         // OS user paths: masks username only, keeps `/home/` prefix visible
@@ -485,11 +482,9 @@ mod tests {
 
     #[test]
     fn detects_adjacent_cards_spaced_cards_adjacent_phones_and_compressed_ipv6() {
-        let cfg = SecretRuleConfig {
-            detect_ips: true,
-            ignore_localhost_ips: true,
-            ..SecretRuleConfig::default()
-        };
+        let mut cfg = SecretRuleConfig::default();
+        cfg.detect_ips = true;
+        cfg.ignore_localhost_ips = true;
         let clf = SecretClassifier::new(cfg).unwrap();
 
         // Adjacent credit cards separated by a single space (both hyphenated and space-grouped)
@@ -731,7 +726,7 @@ mod tests {
         let bg_off = 100 * 3;
         assert_eq!(&dark[bg_off..bg_off + 3], &[255, 255, 255]);
 
-        // Light mode tile (#FFFFFF bg with #111111 ink) remains untouched
+        // Light mode tile (#FFFFFF bg with #111111 ink) has text contrast (`true`) and remains untouched
         let mut light = Vec::with_capacity(2000 * 3);
         for i in 0..2000 {
             if i < 40 {
@@ -741,8 +736,25 @@ mod tests {
             }
         }
         let light_orig = light.clone();
-        assert!(!ocr::normalize_dark_mode_tile(&mut light));
+        assert!(ocr::normalize_dark_mode_tile(&mut light));
         assert_eq!(light, light_orig);
+
+        // Uniform flat tiles (both dark and light) report `has_text_contrast == false`
+        let mut flat_dark = vec![0x1E; 2000 * 3];
+        assert!(!ocr::normalize_dark_mode_tile(&mut flat_dark));
+        let mut flat_light = vec![0xFF; 2000 * 3];
+        assert!(!ocr::normalize_dark_mode_tile(&mut flat_light));
+
+        // Low-contrast dark-mode text (delta 18 >= 12) is NOT falsely skipped
+        let mut low_contrast_dark = Vec::with_capacity(2000 * 3);
+        for i in 0..2000 {
+            if i < 40 {
+                low_contrast_dark.extend_from_slice(&[0x30, 0x30, 0x30]);
+            } else {
+                low_contrast_dark.extend_from_slice(&[0x1E, 0x1E, 0x1E]);
+            }
+        }
+        assert!(ocr::normalize_dark_mode_tile(&mut low_contrast_dark));
     }
 
     #[test]
@@ -859,5 +871,326 @@ mod tests {
             let hits = clf.scan_line(safe);
             assert!(hits.is_empty(), "false positive on `{safe}`: {hits:?}");
         }
+    }
+
+    #[test]
+    fn recognized_line_zeroizes_chars_on_drop() {
+        use zeroize::Zeroize;
+
+        let mut rc = RecognizedChar {
+            ch: 'S',
+            rect: doblur_core::Rect::new(10, 20, 8, 14),
+        };
+        rc.zeroize();
+        assert_eq!(rc.ch, '\0');
+        assert_eq!(rc.rect, doblur_core::Rect::new(0, 0, 0, 0));
+
+        let mut line = synthetic_line("SECRET_TOKEN_99", 12, 34, 8, 16);
+        line.zeroize_chars();
+        assert!(line
+            .chars
+            .iter()
+            .all(|c| c.ch == '\0' && c.rect == doblur_core::Rect::new(0, 0, 0, 0)));
+        assert_eq!(line.line_rect, doblur_core::Rect::new(0, 0, 0, 0));
+        drop(line);
+    }
+
+    #[test]
+    fn secret_rule_config_debug_never_leaks_custom_rules() {
+        let mut cfg = SecretRuleConfig::default();
+        cfg.custom_blocklist = vec!["UltraSecretProjectCodename".to_string()];
+        cfg.custom_regexes = vec![r"TOPSECRET-\d{8}".to_string()];
+        let dbg = format!("{cfg:?}");
+        assert!(
+            !dbg.contains("UltraSecretProjectCodename"),
+            "Debug output leaked custom_blocklist entry: {dbg}"
+        );
+        assert!(
+            !dbg.contains("TOPSECRET"),
+            "Debug output leaked custom_regexes pattern: {dbg}"
+        );
+        assert!(dbg.contains("custom_blocklist_count: 1"));
+        assert!(dbg.contains("custom_regexes_count: 1"));
+    }
+
+    #[test]
+    fn custom_regex_and_blocklist_limits_reject_abuse() {
+        // Too many custom regexes (> 128)
+        let mut too_many_re = SecretRuleConfig::default();
+        too_many_re.custom_regexes = (0..=MAX_CUSTOM_REGEXES)
+            .map(|i| format!(r"TOK_{i}"))
+            .collect();
+        assert!(matches!(
+            SecretClassifier::new(too_many_re),
+            Err(DetectError::RegexCompile(_))
+        ));
+
+        // Single custom regex exceeding 2048 bytes
+        let mut too_long_re = SecretRuleConfig::default();
+        too_long_re.custom_regexes = vec!["a".repeat(MAX_CUSTOM_REGEX_LEN + 1)];
+        assert!(matches!(
+            SecretClassifier::new(too_long_re),
+            Err(DetectError::RegexCompile(_))
+        ));
+
+        // Compiled NFA size exceeding 256 KiB size_limit
+        let mut giant_nfa_re = SecretRuleConfig::default();
+        giant_nfa_re.custom_regexes = vec!["(?:[a-zA-Z0-9]{100}){100}".to_string()];
+        assert!(matches!(
+            SecretClassifier::new(giant_nfa_re),
+            Err(DetectError::RegexCompile(_))
+        ));
+
+        // Excessive nesting depth exceeding nest_limit(32)
+        let mut deep_nest_re = SecretRuleConfig::default();
+        deep_nest_re.custom_regexes = vec![format!("{}a{}", "(".repeat(40), ")".repeat(40))];
+        assert!(matches!(
+            SecretClassifier::new(deep_nest_re),
+            Err(DetectError::RegexCompile(_))
+        ));
+
+        // Too many custom blocklist entries (> 2048)
+        let mut too_many_bl = SecretRuleConfig::default();
+        too_many_bl.custom_blocklist = (0..=MAX_CUSTOM_BLOCKLIST)
+            .map(|i| format!("word_{i}"))
+            .collect();
+        assert!(matches!(
+            SecretClassifier::new(too_many_bl),
+            Err(DetectError::BlocklistBuild(_))
+        ));
+    }
+
+    #[test]
+    fn env_mixed_template_password_redacted_while_pure_template_stays_safe() {
+        let clf = default_classifier();
+
+        // Mixed real passwords containing `${...}` MUST be redacted
+        for secret_line in [
+            "DB_PASS=P@ss${1}word!",
+            "DB_PASSWORD=${1}UltraSecret99!${2}",
+            "API_SECRET=live_${env}_9876543210",
+        ] {
+            let hits = clf.scan_line(secret_line);
+            assert!(
+                !hits.is_empty(),
+                "mixed password with template syntax MUST be redacted: `{secret_line}`"
+            );
+            assert_eq!(hits[0].category, DetectionCategory::EnvSecret);
+        }
+
+        // Pure template references MUST stay unredacted
+        for safe_line in [
+            "API_KEY=${MY_API_KEY}",
+            "DB_PASSWORD=\"${DB_SECRET_REF}\"",
+            "const mapKey = `${tenantId}:${workspaceId}`;",
+        ] {
+            let hits = clf.scan_line(safe_line);
+            assert!(
+                hits.is_empty(),
+                "pure template reference should stay safe: `{safe_line}` -> {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_obfuscated_secrets_detected_with_valid_utf8_spans() {
+        let clf = default_classifier();
+
+        // Zero-width space inside OpenAI key
+        let zw_openai = format!(
+            "token sk-proj-\u{200B}{}",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        );
+        let hits = clf.scan_line(&zw_openai);
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected zero-width OpenAI key match: {hits:?}"
+        );
+        assert_eq!(hits[0].category, DetectionCategory::ApiKey);
+        assert!(zw_openai.is_char_boundary(hits[0].start_byte));
+        assert!(zw_openai.is_char_boundary(hits[0].end_byte));
+        assert_eq!(
+            &zw_openai[hits[0].start_byte..hits[0].end_byte],
+            &zw_openai["token ".len()..]
+        );
+
+        // Fullwidth ASCII AWS access key ID fixture
+        let fw_aws = "key \u{FF21}\u{FF2B}\u{FF29}\u{FF21}IOSFODNN7EXAMPLE end";
+        let fw_hits = clf.scan_line(fw_aws);
+        assert_eq!(
+            fw_hits.len(),
+            1,
+            "expected fullwidth AWS key match: {fw_hits:?}"
+        );
+        assert_eq!(fw_hits[0].category, DetectionCategory::ApiKey);
+        assert!(fw_aws.is_char_boundary(fw_hits[0].start_byte));
+        assert!(fw_aws.is_char_boundary(fw_hits[0].end_byte));
+        assert_eq!(
+            &fw_aws[fw_hits[0].start_byte..fw_hits[0].end_byte],
+            "\u{FF21}\u{FF2B}\u{FF29}\u{FF21}IOSFODNN7EXAMPLE"
+        );
+
+        // Bidi override + soft hyphen inside GitHub token
+        let bidi_gh = format!(
+            "ghp_\u{202E}\u{00AD}{}",
+            "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"
+        );
+        let bidi_hits = clf.scan_line(&bidi_gh);
+        assert_eq!(bidi_hits.len(), 1);
+        assert_eq!(bidi_hits[0].category, DetectionCategory::ApiKey);
+        assert_eq!(
+            &bidi_gh[bidi_hits[0].start_byte..bidi_hits[0].end_byte],
+            bidi_gh
+        );
+    }
+
+    #[test]
+    fn layered_detector_hot_swap_rules_scan_text_and_exclusions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingOcr {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl OcrBackend for CountingOcr {
+            fn recognize_region(
+                &self,
+                _frame: &doblur_core::Frame,
+                _region: doblur_core::Rect,
+            ) -> Result<Vec<RecognizedLine>, DetectError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+
+            fn name(&self) -> &str {
+                "counting-mock-ocr"
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let detector = LayeredDetector::new(
+            default_classifier(),
+            Some(Arc::new(CountingOcr {
+                calls: Arc::clone(&calls),
+            })),
+            None,
+        );
+
+        // Before hot-swap: custom keyword is not masked
+        let sample = concat!(
+            "Deploying PhoenixVaultProd with ",
+            "sk-proj-",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz012345\nbenign line"
+        );
+        let (redacted_before, cats_before) = detector.scan_text_redacted(sample);
+        assert!(redacted_before.contains("PhoenixVaultProd"));
+        assert!(!redacted_before.contains("sk-proj-"));
+        assert!(redacted_before.contains("[REDACTED:ApiKey]"));
+        assert!(redacted_before.ends_with("\nbenign line"));
+        assert_eq!(cats_before, vec![DetectionCategory::ApiKey]);
+
+        // Hot-swap rules with new custom blocklist word
+        let mut updated_rules = SecretRuleConfig::default();
+        updated_rules.custom_blocklist = vec!["PhoenixVaultProd".to_string()];
+        detector.update_rules(updated_rules).unwrap();
+
+        let (redacted_after, cats_after) = detector.scan_text_redacted(sample);
+        assert!(!redacted_after.contains("PhoenixVaultProd"));
+        assert!(redacted_after.contains("[REDACTED:CustomRule]"));
+        assert!(redacted_after.contains("[REDACTED:ApiKey]"));
+        assert_eq!(
+            cats_after,
+            vec![DetectionCategory::CustomRule, DetectionCategory::ApiKey]
+        );
+
+        // Exclusions skip OCR completely when dirty regions are covered by excluded_rects
+        let frame = doblur_core::Frame::new_blank(1920, 1080, 1).unwrap();
+        let dirty = vec![doblur_core::Rect::new(200, 200, 128, 64)];
+        let excluded_window = vec![doblur_core::Rect::new(100, 100, 600, 400)];
+        let _ = detector
+            .detect_with_exclusions_impl(&frame, &dirty, &[], &excluded_window)
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "dirty tiles inside excluded app window must NOT invoke OCR"
+        );
+
+        // Uncovered dirty region DOES invoke OCR
+        let uncovered_dirty = vec![doblur_core::Rect::new(900, 700, 128, 64)];
+        let _ = detector
+            .detect_with_exclusions_impl(&frame, &uncovered_dirty, &[], &excluded_window)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn load_verified_model_bytes_verifies_sha256_and_rejects_bad_files() {
+        use sha2::{Digest, Sha256};
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("doblur-model-verify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let payload = b"doblur verified model payload bytes";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let sha_static: &'static str = Box::leak(expected_sha.into_boxed_str());
+        let spec = ModelSpec {
+            name: "test-model",
+            filename: "test.onnx",
+            url: "https://example.invalid/test.onnx",
+            sha256: sha_static,
+            approx_bytes: payload.len() as u64,
+        };
+
+        // Missing file -> ModelMissing
+        assert!(matches!(
+            load_verified_model_bytes(&spec, &tmp_dir),
+            Err(DetectError::ModelMissing { .. })
+        ));
+
+        // Valid file -> exact verified bytes returned
+        let model_path = tmp_dir.join("test.onnx");
+        std::fs::write(&model_path, payload).unwrap();
+        let loaded = load_verified_model_bytes(&spec, &tmp_dir).unwrap();
+        assert_eq!(loaded, payload);
+
+        // Tampered file -> ChecksumMismatch
+        std::fs::write(&model_path, b"tampered").unwrap();
+        assert!(matches!(
+            load_verified_model_bytes(&spec, &tmp_dir),
+            Err(DetectError::ChecksumMismatch { .. })
+        ));
+
+        // Symlinked model file -> rejected on Unix
+        #[cfg(unix)]
+        {
+            let real_path = tmp_dir.join("real.onnx");
+            std::fs::write(&real_path, payload).unwrap();
+            std::fs::remove_file(&model_path).unwrap();
+            std::os::unix::fs::symlink(&real_path, &model_path).unwrap();
+            assert!(matches!(
+                load_verified_model_bytes(&spec, &tmp_dir),
+                Err(DetectError::Io(_))
+            ));
+        }
+
+        // Oversized file exceeding max_model_bytes(spec) -> rejected immediately by verify_model
+        let oversized_path = tmp_dir.join("test.onnx");
+        let _ = std::fs::remove_file(&oversized_path);
+        {
+            let f = std::fs::File::create(&oversized_path).unwrap();
+            // max_model_bytes(spec) = payload.len() + 5 MiB; set_len creates a sparse oversized file.
+            f.set_len(payload.len() as u64 + 6 * 1024 * 1024).unwrap();
+        }
+        assert!(
+            matches!(verify_model(&tmp_dir, spec), Err(DetectError::Io(_))),
+            "verify_model must reject oversized sparse model files without unbounded hashing"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

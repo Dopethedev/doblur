@@ -20,8 +20,10 @@ pub enum TrayStatus {
     ActiveClean = 1,
     /// Actively redacting secrets on screen (Amber).
     Redacting = 2,
-    /// Panic blackout or fail-closed shield engaged (Red).
+    /// Panic blackout or freeze engaged (Red).
     PanicOrShield = 3,
+    /// Fail-closed privacy shield engaged due to timeout/error/window outage (Violet).
+    FailClosed = 4,
 }
 
 #[cfg(target_os = "linux")]
@@ -31,6 +33,7 @@ impl TrayStatus {
             1 => Self::ActiveClean,
             2 => Self::Redacting,
             3 => Self::PanicOrShield,
+            4 => Self::FailClosed,
             _ => Self::Standby,
         }
     }
@@ -41,6 +44,7 @@ impl TrayStatus {
             Self::ActiveClean => "doblur — Active & Clean",
             Self::Redacting => "doblur — Redacting Secrets",
             Self::PanicOrShield => "doblur — PANIC / SHIELD ACTIVE",
+            Self::FailClosed => "doblur — FAIL-CLOSED SHIELD",
         }
     }
 
@@ -51,6 +55,7 @@ impl TrayStatus {
             Self::ActiveClean => [255, 34, 197, 94],   // Green
             Self::Redacting => [255, 245, 158, 11],    // Amber
             Self::PanicOrShield => [255, 239, 68, 68], // Red
+            Self::FailClosed => [255, 139, 92, 246],   // Violet
         }
     }
 }
@@ -60,7 +65,10 @@ impl TrayStatus {
 pub struct TrayIndicator {
     status: Arc<AtomicU8>,
     #[cfg(target_os = "linux")]
-    notify_tx: Option<crossbeam_channel::Sender<TrayStatus>>,
+    notify_tx: Option<crossbeam_channel::Sender<()>>,
+    /// Dropped only when every `TrayIndicator` clone is gone, signaling `doblur-sni-tray` to exit.
+    #[cfg(target_os = "linux")]
+    _shutdown_tx: Option<crossbeam_channel::Sender<()>>,
 }
 
 impl TrayIndicator {
@@ -69,7 +77,11 @@ impl TrayIndicator {
         let status = Arc::new(AtomicU8::new(initial as u8));
 
         #[cfg(target_os = "linux")]
-        let notify_tx = linux_sni::spawn_sni_tray(Arc::clone(&status), panic_controller);
+        let (notify_tx, _shutdown_tx) =
+            match linux_sni::spawn_sni_tray(Arc::clone(&status), panic_controller) {
+                Some((notify, shutdown)) => (Some(notify), Some(shutdown)),
+                None => (None, None),
+            };
 
         #[cfg(not(target_os = "linux"))]
         let _ = panic_controller;
@@ -78,6 +90,8 @@ impl TrayIndicator {
             status,
             #[cfg(target_os = "linux")]
             notify_tx,
+            #[cfg(target_os = "linux")]
+            _shutdown_tx,
         }
     }
 
@@ -87,7 +101,7 @@ impl TrayIndicator {
         #[cfg(target_os = "linux")]
         if prev != next as u8 {
             if let Some(ref tx) = self.notify_tx {
-                let _ = tx.try_send(next);
+                let _ = tx.try_send(());
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -100,7 +114,9 @@ impl TrayIndicator {
 #[cfg(target_os = "linux")]
 fn render_sni_icon_argb(status: TrayStatus) -> (i32, i32, Vec<u8>) {
     const SIZE: i32 = 22;
+    const RING_ARGB: [f32; 4] = [240.0, 18.0, 22.0, 32.0];
     let [a, r, g, b] = status.argb_color();
+    let fill_argb = [f32::from(a), f32::from(r), f32::from(g), f32::from(b)];
     let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
     let center = (SIZE as f32 - 1.0) / 2.0;
     let outer_r = 9.0f32;
@@ -111,19 +127,31 @@ fn render_sni_icon_argb(status: TrayStatus) -> (i32, i32, Vec<u8>) {
             let dx = x as f32 - center;
             let dy = y as f32 - center;
             let dist = (dx * dx + dy * dy).sqrt();
-            let idx = ((y * SIZE + x) * 4) as usize;
-            if dist <= inner_r {
-                pixels[idx] = a;
-                pixels[idx + 1] = r;
-                pixels[idx + 2] = g;
-                pixels[idx + 3] = b;
-            } else if dist <= outer_r {
-                // Dark crisp ring border
-                pixels[idx] = 240;
-                pixels[idx + 1] = 18;
-                pixels[idx + 2] = 22;
-                pixels[idx + 3] = 32;
+            let outer_cov = (outer_r + 0.5 - dist).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
             }
+            let inner_cov = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
+            let ring_w = 1.0 - inner_cov;
+
+            let out_a = ((fill_argb[0] * inner_cov + RING_ARGB[0] * ring_w) * outer_cov)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let out_r = (fill_argb[1] * inner_cov + RING_ARGB[1] * ring_w)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let out_g = (fill_argb[2] * inner_cov + RING_ARGB[2] * ring_w)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let out_b = (fill_argb[3] * inner_cov + RING_ARGB[3] * ring_w)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+
+            let idx = ((y * SIZE + x) * 4) as usize;
+            pixels[idx] = out_a;
+            pixels[idx + 1] = out_r;
+            pixels[idx + 2] = out_g;
+            pixels[idx + 3] = out_b;
         }
     }
     (SIZE, SIZE, pixels)
@@ -149,7 +177,7 @@ mod linux_sni {
     struct DoblurSni {
         status: Arc<AtomicU8>,
         panic_controller: PanicController,
-        notify_tx: Sender<TrayStatus>,
+        notify_tx: Sender<()>,
     }
 
     #[interface(name = "org.kde.StatusNotifierItem")]
@@ -204,7 +232,7 @@ mod linux_sni {
                 TrayStatus::ActiveClean
             };
             self.status.store(next as u8, Ordering::Release);
-            let _ = self.notify_tx.try_send(next);
+            let _ = self.notify_tx.try_send(());
             info!(
                 panic_active = now_active,
                 "toggled Panic Blackout from system tray icon"
@@ -224,9 +252,10 @@ mod linux_sni {
     pub(super) fn spawn_sni_tray(
         status: Arc<AtomicU8>,
         panic_controller: PanicController,
-    ) -> Option<Sender<TrayStatus>> {
-        let (tx, rx) = bounded::<TrayStatus>(8);
-        let sni_notify_tx = tx.clone();
+    ) -> Option<(Sender<()>, Sender<()>)> {
+        let (notify_tx, notify_rx) = bounded::<()>(8);
+        let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
+        let sni_notify_tx = notify_tx.clone();
         let spawned = thread::Builder::new()
             .name("doblur-sni-tray".to_string())
             .spawn(move || {
@@ -259,19 +288,27 @@ mod linux_sni {
                 );
                 info!(bus_name = %bus_name, "registered native StatusNotifierItem system tray icon");
 
-                while let Ok(_next) = rx.recv() {
-                    if let Ok(iface_ref) = conn
-                        .object_server()
-                        .interface::<_, DoblurSni>("/StatusNotifierItem")
-                    {
-                        let ctx = iface_ref.signal_context();
-                        let _ = zbus::block_on(DoblurSni::new_icon(ctx));
-                        let _ = zbus::block_on(DoblurSni::new_title(ctx));
-                        let _ = zbus::block_on(DoblurSni::new_tool_tip(ctx));
+                loop {
+                    crossbeam_channel::select! {
+                        recv(shutdown_rx) -> _ => break,
+                        recv(notify_rx) -> msg => {
+                            if msg.is_err() {
+                                break;
+                            }
+                            if let Ok(iface_ref) = conn
+                                .object_server()
+                                .interface::<_, DoblurSni>("/StatusNotifierItem")
+                            {
+                                let ctx = iface_ref.signal_context();
+                                let _ = zbus::block_on(DoblurSni::new_icon(ctx));
+                                let _ = zbus::block_on(DoblurSni::new_title(ctx));
+                                let _ = zbus::block_on(DoblurSni::new_tool_tip(ctx));
+                            }
+                        }
                     }
                 }
             });
 
-        spawned.ok().map(|_| tx)
+        spawned.ok().map(|_| (notify_tx, shutdown_tx))
     }
 }

@@ -1,34 +1,113 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::net::Ipv6Addr;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use doblur_core::DetectionCategory;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::DetectError;
 
+/// Maximum number of user-defined custom regex patterns permitted.
+pub const MAX_CUSTOM_REGEXES: usize = 128;
+/// Maximum byte length of a single user-defined custom regex pattern.
+pub const MAX_CUSTOM_REGEX_LEN: usize = 2048;
+/// Maximum number of user-defined custom blocklist entries permitted.
+pub const MAX_CUSTOM_BLOCKLIST: usize = 2048;
+const CUSTOM_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+const CUSTOM_REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
+const CUSTOM_REGEX_NEST_LIMIT: u32 = 32;
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_entropy_min_len() -> usize {
+    20
+}
+
+const fn default_entropy_threshold() -> f64 {
+    4.2
+}
+
 /// Configuration controlling Layer 1 secret, PII, entropy, and custom blocklist detection.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+///
+/// The manual `Debug` implementation intentionally prints only counts for `custom_blocklist`
+/// and `custom_regexes` so user-supplied sensitive keywords or patterns never leak into logs,
+/// and `Drop` zeroizes every string in `custom_blocklist` and `custom_regexes`.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecretRuleConfig {
+    #[serde(default = "default_true")]
     pub detect_api_keys: bool,
+    #[serde(default = "default_true")]
     pub detect_env_secrets: bool,
+    #[serde(default = "default_true")]
     pub detect_jwts: bool,
+    #[serde(default = "default_true")]
     pub detect_db_urls: bool,
+    #[serde(default = "default_true")]
     pub detect_private_keys: bool,
+    #[serde(default = "default_true")]
     pub detect_emails: bool,
+    #[serde(default = "default_true")]
     pub detect_credit_cards: bool,
+    #[serde(default = "default_true")]
     pub detect_phones: bool,
+    #[serde(default)]
     pub detect_ips: bool,
+    #[serde(default = "default_true")]
     pub ignore_localhost_ips: bool,
+    #[serde(default)]
     pub detect_user_paths: bool,
+    #[serde(default = "default_true")]
     pub detect_crypto_wallets: bool,
+    #[serde(default = "default_true")]
     pub detect_high_entropy: bool,
+    #[serde(default = "default_entropy_min_len")]
     pub entropy_min_len: usize,
+    #[serde(default = "default_entropy_threshold")]
     pub entropy_threshold: f64,
+    #[serde(default)]
     pub custom_blocklist: Vec<String>,
+    #[serde(default)]
     pub custom_regexes: Vec<String>,
+}
+
+impl fmt::Debug for SecretRuleConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretRuleConfig")
+            .field("detect_api_keys", &self.detect_api_keys)
+            .field("detect_env_secrets", &self.detect_env_secrets)
+            .field("detect_jwts", &self.detect_jwts)
+            .field("detect_db_urls", &self.detect_db_urls)
+            .field("detect_private_keys", &self.detect_private_keys)
+            .field("detect_emails", &self.detect_emails)
+            .field("detect_credit_cards", &self.detect_credit_cards)
+            .field("detect_phones", &self.detect_phones)
+            .field("detect_ips", &self.detect_ips)
+            .field("ignore_localhost_ips", &self.ignore_localhost_ips)
+            .field("detect_user_paths", &self.detect_user_paths)
+            .field("detect_crypto_wallets", &self.detect_crypto_wallets)
+            .field("detect_high_entropy", &self.detect_high_entropy)
+            .field("entropy_min_len", &self.entropy_min_len)
+            .field("entropy_threshold", &self.entropy_threshold)
+            .field("custom_blocklist_count", &self.custom_blocklist.len())
+            .field("custom_regexes_count", &self.custom_regexes.len())
+            .finish()
+    }
+}
+
+impl Drop for SecretRuleConfig {
+    fn drop(&mut self) {
+        for entry in &mut self.custom_blocklist {
+            entry.zeroize();
+        }
+        for pattern in &mut self.custom_regexes {
+            pattern.zeroize();
+        }
+    }
 }
 
 impl Default for SecretRuleConfig {
@@ -543,7 +622,7 @@ impl SecretClassifier {
         // (`OPENAI API KEY=`, `STRIPE SECRET KEY=`, `DATABASE URL=`, `ADMIN EMAIL=`, `GH PAT=`,
         // `AWS ACCESS KEY ID=`, `"api key":`), and `#` inside passwords.
         let env_pattern = Regex::new(
-            r#"(?i)(?:^|[^A-Za-z0-9_-])["']?((?:[A-Za-z0-9_-]*(?:AP[I1?][_\-\s]{1,2}KEY|SECRET|TOKEN|PASS[WV]ORD|PASSWD|PWD|PRIVATE[_\-\s]{1,2}KEY|DATABASE[_\-\s]{1,2}UR[IL]|PG[_\-\s]{1,2}UR[IL]|DB[_\-\s]{1,2}UR[IL]|MONGO(?:DB)?[_\-\s]{1,2}UR[IL]|REDIS[_\-\s]{1,2}UR[IL]|ACCESS[_\-\s]{1,2}KEY(?:[_\-\s]{1,2}ID)?|CLIENT[_\-\s]{1,2}SECRET|AUTH[_\-\s]{1,2}KEY|WEBHOOK(?:[_\-\s]{1,2}(?:SECRET|URL|URI))?|SIGNING[_\-\s]{1,2}KEY|(?:STRIPE|OPENAI|ANTHROPIC|AWS|LIVE|MASTER)[_\-\s]{1,2}(?:[A-Z0-9]+[_\-\s]{1,2}){0,2}KEY(?:[_\-\s]{1,2}ID)?|JWT|BEARER|CREDENTIAL|(?:GH|GITHUB|GITLAB|DOCKER|NPM|PERSONAL|ACCESS|AUTH)[_\-\s]{1,2}PAT|(?:ADMIN|BILLING|PERSONAL|PRIVATE|USER|CONTACT|SUPPORT|WORK|ACCOUNT|ALERT|SPEAKER|OWNER|DEVOPS|OPS|PRIMARY|RECOVERY|LOGIN)[_\-\s]{1,2}EMAIL|KEY)[A-Za-z0-9_-]*))["']?\s*[:=]\s*("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s][^\n]*)"#,
+            r#"(?i)(?:^|[^A-Za-z0-9_-])["']?((?:[A-Za-z0-9_-]*(?:AP[I1?][_\-\s]{1,2}KEY|SECRET|TOKEN|PASS[WV]ORD|PASSWD|[_\-\s]{1,2}PASS\b|PWD|PRIVATE[_\-\s]{1,2}KEY|DATABASE[_\-\s]{1,2}UR[IL]|PG[_\-\s]{1,2}UR[IL]|DB[_\-\s]{1,2}UR[IL]|MONGO(?:DB)?[_\-\s]{1,2}UR[IL]|REDIS[_\-\s]{1,2}UR[IL]|ACCESS[_\-\s]{1,2}KEY(?:[_\-\s]{1,2}ID)?|CLIENT[_\-\s]{1,2}SECRET|AUTH[_\-\s]{1,2}KEY|WEBHOOK(?:[_\-\s]{1,2}(?:SECRET|URL|URI))?|SIGNING[_\-\s]{1,2}KEY|(?:STRIPE|OPENAI|ANTHROPIC|AWS|LIVE|MASTER)[_\-\s]{1,2}(?:[A-Z0-9]+[_\-\s]{1,2}){0,2}KEY(?:[_\-\s]{1,2}ID)?|JWT|BEARER|CREDENTIAL|(?:GH|GITHUB|GITLAB|DOCKER|NPM|PERSONAL|ACCESS|AUTH)[_\-\s]{1,2}PAT|(?:ADMIN|BILLING|PERSONAL|PRIVATE|USER|CONTACT|SUPPORT|WORK|ACCOUNT|ALERT|SPEAKER|OWNER|DEVOPS|OPS|PRIMARY|RECOVERY|LOGIN)[_\-\s]{1,2}EMAIL|KEY)[A-Za-z0-9_-]*))["']?\s*[:=]\s*("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s][^\n]*)"#,
         )?;
 
         let email_pattern = Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")?;
@@ -612,6 +691,11 @@ impl SecretClassifier {
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
             .collect();
+        if filtered_blocklist.len() > MAX_CUSTOM_BLOCKLIST {
+            return Err(DetectError::BlocklistBuild(format!(
+                "custom_blocklist exceeds maximum of {MAX_CUSTOM_BLOCKLIST} entries"
+            )));
+        }
         let custom_blocklist = if filtered_blocklist.is_empty() {
             None
         } else {
@@ -623,11 +707,30 @@ impl SecretClassifier {
             )
         };
 
-        let mut custom_regexes = Vec::with_capacity(config.custom_regexes.len());
-        for raw in &config.custom_regexes {
-            if !raw.trim().is_empty() {
-                custom_regexes.push(Regex::new(raw)?);
+        let non_empty_regexes: Vec<&str> = config
+            .custom_regexes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if non_empty_regexes.len() > MAX_CUSTOM_REGEXES {
+            return Err(DetectError::RegexCompile(regex::Error::Syntax(format!(
+                "custom_regexes exceeds maximum of {MAX_CUSTOM_REGEXES} patterns"
+            ))));
+        }
+        let mut custom_regexes = Vec::with_capacity(non_empty_regexes.len());
+        for trimmed in non_empty_regexes {
+            if trimmed.len() > MAX_CUSTOM_REGEX_LEN {
+                return Err(DetectError::RegexCompile(regex::Error::Syntax(format!(
+                    "custom regex exceeds maximum length of {MAX_CUSTOM_REGEX_LEN} bytes"
+                ))));
             }
+            let re = RegexBuilder::new(trimmed)
+                .size_limit(CUSTOM_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(CUSTOM_REGEX_DFA_SIZE_LIMIT)
+                .nest_limit(CUSTOM_REGEX_NEST_LIMIT)
+                .build()?;
+            custom_regexes.push(re);
         }
 
         Ok(Self {
@@ -687,17 +790,52 @@ impl SecretClassifier {
 
     /// Scans a single line of text and returns merged, non-overlapping sensitive byte spans.
     ///
+    /// When `line` contains non-ASCII characters, also runs a normalized shadow scan stripping
+    /// zero-width/bidi/soft-hyphen obfuscators and folding fullwidth ASCII + non-ASCII spaces,
+    /// translating matched spans cleanly back to original UTF-8 byte boundaries.
+    ///
     /// Never logs or retains the input text.
     pub fn scan_line(&self, line: &str) -> Vec<TextSpanMatch> {
         if line.is_empty() {
             return Vec::new();
         }
         let mut matches = Vec::new();
+        self.scan_line_raw(line, &mut matches);
 
+        if !line.is_ascii() {
+            if let Some(shadow) = build_normalized_shadow(line) {
+                let mut shadow_matches = Vec::new();
+                self.scan_line_raw(&shadow.text, &mut shadow_matches);
+                for sm in shadow_matches {
+                    if sm.start_byte < sm.end_byte && sm.end_byte <= shadow.byte_map.len() {
+                        let orig_start = shadow.byte_map[sm.start_byte].0;
+                        let orig_end = shadow.byte_map[sm.end_byte - 1].1;
+                        if orig_start < orig_end
+                            && orig_end <= line.len()
+                            && line.is_char_boundary(orig_start)
+                            && line.is_char_boundary(orig_end)
+                        {
+                            matches.push(TextSpanMatch {
+                                start_byte: orig_start,
+                                end_byte: orig_end,
+                                category: sm.category,
+                                confidence: sm.confidence,
+                                redact_to_line_end: sm.redact_to_line_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        merge_overlapping_spans(matches)
+    }
+
+    fn scan_line_raw(&self, line: &str, matches: &mut Vec<TextSpanMatch>) {
         // 1. Cloud / AI API keys
         if self.config.detect_api_keys {
             for pat in &self.api_key_patterns {
-                self.collect_pattern_matches(line, pat, &mut matches);
+                self.collect_pattern_matches(line, pat, matches);
             }
             for m in self.aws_key_pattern.find_iter(line) {
                 let suffix = &m.as_str()[4..];
@@ -728,7 +866,7 @@ impl SecretClassifier {
                 _ => true,
             };
             if enabled {
-                self.collect_pattern_matches(line, pat, &mut matches);
+                self.collect_pattern_matches(line, pat, matches);
             }
         }
 
@@ -976,7 +1114,7 @@ impl SecretClassifier {
 
         // 8. High-entropy secret heuristic (only when a secret context keyword appears on the line)
         if self.config.detect_high_entropy && self.context_keywords.is_match(line) {
-            self.scan_high_entropy_tokens(line, &mut matches);
+            self.scan_high_entropy_tokens(line, matches);
         }
 
         // 9. User custom blocklist (exact case-insensitive words/domains + custom regexes)
@@ -1002,8 +1140,6 @@ impl SecretClassifier {
                 });
             }
         }
-
-        merge_overlapping_spans(matches)
     }
 
     fn collect_pattern_matches(
@@ -1224,14 +1360,37 @@ fn is_benign_key_name(key_upper: &str) -> bool {
     )
 }
 
+fn trim_trailing_code_delims(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        let next = cur.trim_end_matches([',', ';']).trim();
+        let next = if let Some(stripped) = next.strip_suffix('}') {
+            let opens = next.bytes().filter(|&b| b == b'{').count();
+            let closes = next.bytes().filter(|&b| b == b'}').count();
+            if closes > opens {
+                stripped.trim()
+            } else {
+                next
+            }
+        } else {
+            next
+        };
+        if next.len() == cur.len() {
+            return next;
+        }
+        cur = next;
+    }
+}
+
 fn is_non_secret_code_value(val: &str, is_quoted: bool, key_upper: &str) -> bool {
-    let trimmed = val.trim().trim_end_matches([',', ';', '}']).trim();
+    let trimmed = trim_trailing_code_delims(val);
     if trimmed.is_empty() {
         return true;
     }
 
-    // Template interpolations (`${tenantId}:${workspaceId}`)
-    if trimmed.contains("${") && trimmed.contains('}') {
+    // Pure template interpolations (`${MY_API_KEY}`, `` `${tenantId}:${workspaceId}` ``)
+    // without mixed secret literals (so `DB_PASS=P@ss${1}word!` is NEVER exempted).
+    if is_pure_template_reference(trimmed) {
         return true;
     }
 
@@ -1360,9 +1519,7 @@ fn is_generic_placeholder_username(user: &str) -> bool {
 }
 
 pub(crate) fn is_trivial_placeholder_value(val: &str) -> bool {
-    let stripped = val
-        .trim()
-        .trim_end_matches([',', ';', '}'])
+    let stripped = trim_trailing_code_delims(val)
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
         .trim();
     if stripped.len() < 4 {
@@ -1372,9 +1529,12 @@ pub(crate) fn is_trivial_placeholder_value(val: &str) -> bool {
     if stripped.starts_with('<') && stripped.ends_with('>') {
         return true;
     }
-    // Template placeholders (`${API_KEY}`, `{{SECRET}}`)
-    if (stripped.starts_with("${") && stripped.ends_with('}'))
-        || (stripped.starts_with("{{") && stripped.ends_with("}}"))
+    // Pure template placeholders (`${API_KEY}`, `{{SECRET}}`) without mixed secret literals
+    if is_pure_template_reference(stripped)
+        || (stripped.starts_with("{{")
+            && stripped.ends_with("}}")
+            && stripped.len() > 4
+            && !stripped[2..stripped.len() - 2].contains("}}"))
     {
         return true;
     }
@@ -1606,6 +1766,127 @@ pub(crate) fn is_nontrivial_table_value(val: &str) -> bool {
             | "not set"
             | "never"
     )
+}
+
+fn is_obfuscation_ignorable(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+    )
+}
+
+fn fold_unicode_char(ch: char) -> char {
+    match ch {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32((ch as u32) - 0xFF01 + 0x21).unwrap_or(ch),
+        '\u{00A0}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{200A}'
+        | '\u{202F}'
+        | '\u{205F}'
+        | '\u{3000}' => ' ',
+        _ => ch,
+    }
+}
+
+struct NormalizedShadow {
+    text: Zeroizing<String>,
+    byte_map: Vec<(usize, usize)>,
+}
+
+/// Builds a normalized shadow copy of a non-ASCII line by stripping zero-width/bidi/soft-hyphen
+/// obfuscators and folding fullwidth ASCII + non-ASCII whitespace to ASCII, returning both the
+/// zeroized shadow string and a per-byte mapping back to original `(start, end)` UTF-8 boundaries.
+///
+/// Returns `None` if no characters were stripped or folded.
+fn build_normalized_shadow(line: &str) -> Option<NormalizedShadow> {
+    let mut shadow = String::with_capacity(line.len());
+    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(line.len());
+    let mut changed = false;
+
+    for (orig_start, ch) in line.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        if is_obfuscation_ignorable(ch) {
+            changed = true;
+            continue;
+        }
+        let mapped = fold_unicode_char(ch);
+        if mapped != ch {
+            changed = true;
+        }
+        let mapped_len = mapped.len_utf8();
+        shadow.push(mapped);
+        for _ in 0..mapped_len {
+            byte_map.push((orig_start, orig_end));
+        }
+    }
+
+    if !changed || shadow.is_empty() {
+        return None;
+    }
+
+    Some(NormalizedShadow {
+        text: Zeroizing::new(shadow),
+        byte_map,
+    })
+}
+
+/// Returns `true` ONLY if `val` consists exclusively of template variable references
+/// (`${VAR}`, `$VAR`) and benign path/key delimiters (`:`, `/`, `-`, `_`, `.`, space),
+/// with NO mixed literal secret characters (so `DB_PASS=P@ss${1}word!` is NOT exempted).
+fn is_pure_template_reference(val: &str) -> bool {
+    let inner = val
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+        .trim();
+    if !inner.contains("${") {
+        return false;
+    }
+
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut template_count = 0usize;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            let Some(rel_end) = inner[start..].find('}') else {
+                return false;
+            };
+            let expr = &inner[start..start + rel_end];
+            if expr.is_empty() || expr.contains("${") {
+                return false;
+            }
+            template_count += 1;
+            i = start + rel_end + 1;
+        } else if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+        {
+            i += 2;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            template_count += 1;
+        } else if matches!(bytes[i], b':' | b'/' | b'-' | b'_' | b'.' | b' ') {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+
+    template_count > 0
 }
 
 fn merge_overlapping_spans(mut spans: Vec<TextSpanMatch>) -> Vec<TextSpanMatch> {

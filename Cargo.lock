@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "doblur-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-signal",
@@ -1087,16 +1087,19 @@ dependencies = [
  "futures-lite",
  "global-hotkey",
  "image",
+ "libc",
+ "rustix 1.1.7",
  "serde",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
  "zbus 4.4.0",
+ "zeroize",
 ]
 
 [[package]]
 name = "doblur-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "serde",
@@ -1107,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "doblur-detect"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aho-corasick",
  "directories",
@@ -1127,7 +1130,7 @@ dependencies = [
 
 [[package]]
 name = "doblur-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "doblur-core",

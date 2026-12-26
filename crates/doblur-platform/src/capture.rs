@@ -7,6 +7,7 @@ use doblur_core::{Frame, FramePool};
 use tracing::info;
 use tracing::warn;
 use xcap::{FrameReceiver, Monitor, VideoRecorder};
+use zeroize::Zeroize;
 
 use crate::error::PlatformError;
 use crate::traits::{MonitorInfo, ScreenCapturer};
@@ -241,7 +242,9 @@ fn capture_from_monitor(
     if let Some(ref active_stream) = stream {
         let mut newest = None;
         while let Ok(f) = active_stream.receiver.try_recv() {
-            newest = Some(f);
+            if let Some(mut stale) = newest.replace(f) {
+                stale.raw.zeroize();
+            }
         }
         let recv_result = match newest {
             Some(f) => Ok(f),

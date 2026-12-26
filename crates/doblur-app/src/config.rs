@@ -1,7 +1,10 @@
-use std::fs;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
@@ -9,6 +12,14 @@ use directories::ProjectDirs;
 use doblur_core::{MaskStyle, PanicMode, PipelineConfig, Rect, DEFAULT_SENSITIVE_APPS};
 use doblur_detect::SecretRuleConfig;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use tracing::warn;
+
+/// Maximum permitted size for a `config.toml` file (1 MiB) to prevent memory exhaustion.
+pub const MAX_CONFIG_BYTES: u64 = 1_048_576;
+
+const DEFAULT_NOTIF_WIDTH: u32 = 420;
+const DEFAULT_NOTIF_HEIGHT: u32 = 180;
 
 /// Embedded default configuration template (`config/default.toml`).
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../../config/default.toml");
@@ -21,6 +32,30 @@ pub enum ProfileName {
     Streamer,
     Strict,
     AiAgent,
+}
+
+impl ProfileName {
+    /// Canonical lowercase kebab-case name used in CLI, config, and IPC status output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dev => "dev",
+            Self::Streamer => "streamer",
+            Self::Strict => "strict",
+            Self::AiAgent => "ai-agent",
+        }
+    }
+
+    /// Parses a profile name case-insensitively (`dev`, `streamer`, `strict`, `ai-agent`).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn parse_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dev" => Some(Self::Dev),
+            "streamer" => Some(Self::Streamer),
+            "strict" => Some(Self::Strict),
+            "ai-agent" | "ai_agent" | "aiagent" => Some(Self::AiAgent),
+            _ => None,
+        }
+    }
 }
 
 /// Mask style selector exposed on CLI and config.
@@ -165,8 +200,8 @@ impl Default for NotificationMaskSection {
         Self {
             enabled: false,
             corner: NotificationCorner::TopRight,
-            width: 420,
-            height: 180,
+            width: DEFAULT_NOTIF_WIDTH,
+            height: DEFAULT_NOTIF_HEIGHT,
         }
     }
 }
@@ -194,7 +229,7 @@ impl Default for AutoArmSection {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DetectionSection {
     pub detect_api_keys: bool,
@@ -217,6 +252,35 @@ pub struct DetectionSection {
     pub pinned_regions: Vec<[i32; 4]>,
     pub sensitive_apps: Vec<String>,
     pub allowed_apps: Vec<String>,
+}
+
+impl fmt::Debug for DetectionSection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Privacy-safe Debug: NEVER prints raw custom blocklist terms, regex patterns,
+        // sensitive app names, or allowlist strings into logs or diagnostics.
+        f.debug_struct("DetectionSection")
+            .field("detect_api_keys", &self.detect_api_keys)
+            .field("detect_env_secrets", &self.detect_env_secrets)
+            .field("detect_jwts", &self.detect_jwts)
+            .field("detect_db_urls", &self.detect_db_urls)
+            .field("detect_private_keys", &self.detect_private_keys)
+            .field("detect_emails", &self.detect_emails)
+            .field("detect_credit_cards", &self.detect_credit_cards)
+            .field("detect_phones", &self.detect_phones)
+            .field("detect_ips", &self.detect_ips)
+            .field("ignore_localhost_ips", &self.ignore_localhost_ips)
+            .field("detect_user_paths", &self.detect_user_paths)
+            .field("detect_crypto_wallets", &self.detect_crypto_wallets)
+            .field("detect_high_entropy", &self.detect_high_entropy)
+            .field("entropy_min_len", &self.entropy_min_len)
+            .field("entropy_threshold", &self.entropy_threshold)
+            .field("custom_blocklist_count", &self.custom_blocklist.len())
+            .field("custom_regexes_count", &self.custom_regexes.len())
+            .field("pinned_regions_count", &self.pinned_regions.len())
+            .field("sensitive_apps_count", &self.sensitive_apps.len())
+            .field("allowed_apps_count", &self.allowed_apps.len())
+            .finish()
+    }
 }
 
 impl Default for DetectionSection {
@@ -257,6 +321,147 @@ pub fn default_config_path() -> PathBuf {
     PathBuf::from("doblur.toml")
 }
 
+/// Reads a config file bounded to [`MAX_CONFIG_BYTES`] (1 MiB), verifying it is a regular file
+/// and warning on Unix if group/world permission bits (`0o077`) are set.
+fn read_config_file_bounded(path: &Path) -> Result<Option<String>> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to open config file {}", path.display()));
+        }
+    };
+
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect config metadata {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("config path is not a regular file: {}", path.display());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            warn!(
+                path = %path.display(),
+                mode = format!("{mode:03o}"),
+                "config file has overly permissive permissions (group/other access); recommend `chmod 600`"
+            );
+        }
+    }
+
+    let mut raw = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read config file {}", path.display()))?;
+    if raw.len() as u64 > MAX_CONFIG_BYTES {
+        anyhow::bail!(
+            "config file {} exceeds maximum allowed size of {} bytes (1 MiB)",
+            path.display(),
+            MAX_CONFIG_BYTES
+        );
+    }
+
+    let content = String::from_utf8(raw)
+        .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
+    Ok(Some(content))
+}
+
+/// Atomically writes `contents` to `path` with private permissions (`0o600` file, `0o700` parent
+/// directories on Unix), refusing to write through symlinks.
+pub fn atomic_write_private(path: &Path, contents: &[u8]) -> Result<()> {
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to write through symlink: {}", path.display());
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if !parent.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent).with_context(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let ts_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp.{}.{ts_nanos}.{seq}",
+        std::process::id()
+    ));
+
+    let write_result = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to create temporary file {}", tmp_path.display()))?;
+        file.write_all(contents)
+            .with_context(|| format!("failed to write temporary file {}", tmp_path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush temporary file {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync temporary file {}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // Re-verify destination is not a symlink immediately before rename.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            anyhow::bail!("refusing to replace symlink: {}", path.display());
+        }
+    }
+
+    fs::rename(&tmp_path, path).with_context(|| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "failed to atomically replace {} with {}",
+            path.display(),
+            tmp_path.display()
+        )
+    })?;
+    Ok(())
+}
+
 impl AppConfig {
     /// Loads configuration from `explicit_path` or the OS default path, falling back to built-in defaults.
     pub fn load(explicit_path: Option<&Path>) -> Result<Self> {
@@ -265,15 +470,13 @@ impl AppConfig {
             None => default_config_path(),
         };
 
-        if !path.exists() {
+        let Some(content) = read_config_file_bounded(&path)? else {
             if explicit_path.is_some() {
                 anyhow::bail!("config file not found: {}", path.display());
             }
             return Ok(Self::default());
-        }
+        };
 
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read config file {}", path.display()))?;
         let mut cfg: Self = toml::from_str(&content)
             .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
         cfg.apply_profile_defaults(cfg.active_profile);
@@ -362,6 +565,9 @@ impl AppConfig {
             ProfileName::Dev => {
                 self.detection.detect_ips = false;
                 self.detection.ignore_localhost_ips = true;
+                self.detection.detect_user_paths = false;
+                self.detection.entropy_threshold = 4.2;
+                self.notification_mask.enabled = false;
             }
             ProfileName::Streamer => {
                 self.pipeline.target_fps = 60;
@@ -430,7 +636,7 @@ impl AppConfig {
             detect_user_paths: self.detection.detect_user_paths,
             detect_crypto_wallets: self.detection.detect_crypto_wallets,
             detect_high_entropy: self.detection.detect_high_entropy,
-            entropy_min_len: self.detection.entropy_min_len,
+            entropy_min_len: self.detection.entropy_min_len.clamp(4, 256),
             entropy_threshold: self.detection.entropy_threshold,
             custom_blocklist: self.detection.custom_blocklist.clone(),
             custom_regexes: self.detection.custom_regexes.clone(),
@@ -459,9 +665,17 @@ impl AppConfig {
             None
         };
 
-        let delay_ms = delay_ms_override.unwrap_or(self.pipeline.buffer_delay_ms);
-        let ring_capacity = (((u64::from(self.pipeline.target_fps.max(30)) * delay_ms) / 1000) + 6)
-            .max(12) as usize;
+        let delay_ms = delay_ms_override
+            .unwrap_or(self.pipeline.buffer_delay_ms)
+            .clamp(0, 2000);
+        let clamped_fps = self.pipeline.target_fps.clamp(1, 60);
+        let ring_capacity = (((u64::from(clamped_fps.max(30)) * delay_ms) / 1000) + 6)
+            .max(12)
+            .clamp(4, 64) as usize;
+        let detect_timeout_ms = self.pipeline.detect_timeout_ms.clamp(50, 10_000);
+        let ocr_min_interval_ms = self.pipeline.ocr_min_interval_ms.clamp(0, 5000);
+        let pad_x = self.pipeline.pad_x.clamp(0, 200);
+        let pad_y = self.pipeline.pad_y.clamp(0, 200);
 
         let pinned_rects: Vec<Rect> = self
             .detection
@@ -478,11 +692,11 @@ impl AppConfig {
 
         PipelineConfig {
             buffer_delay: Duration::from_millis(delay_ms),
-            detect_timeout: Duration::from_millis(self.pipeline.detect_timeout_ms),
+            detect_timeout: Duration::from_millis(detect_timeout_ms),
             ring_capacity,
             mask_style: self.build_mask_style(mask_override),
-            pad_x: self.pipeline.pad_x,
-            pad_y: self.pipeline.pad_y,
+            pad_x,
+            pad_y,
             sticky_ttl: Duration::from_millis(self.pipeline.sticky_ttl_ms),
             notification_mask_rect,
             pinned_regions: Arc::new(RwLock::new(pinned_rects)),
@@ -491,72 +705,46 @@ impl AppConfig {
             scroll_tracking: self.pipeline.scroll_tracking,
             fail_closed_prefer_last_safe: self.pipeline.fail_closed_prefer_last_safe,
             worker_threads: 0,
-            ocr_min_interval: Duration::from_millis(self.pipeline.ocr_min_interval_ms),
+            ocr_min_interval: Duration::from_millis(ocr_min_interval_ms),
+            live_mask_style: None,
+            live_notification_mask: None,
+            force_rescan: None,
+            strict_window_fail_closed: self.active_profile == ProfileName::Strict,
+            live_strict_window_fail_closed: None,
         }
     }
 
-    /// Persists updated `pinned_regions` atomically into the TOML config file at `path`.
+    /// Persists updated `pinned_regions` atomically with `0o600` permissions into the TOML config
+    /// file at `path`.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn save_pinned_regions(path: &Path, regions: &[Rect]) -> Result<()> {
-        use std::io::Write;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-        let mut cfg = if path.exists() {
-            let content = fs::read_to_string(path)
-                .with_context(|| format!("failed to read config file {}", path.display()))?;
-            toml::from_str(&content)
-                .with_context(|| format!("failed to parse TOML config {}", path.display()))?
-        } else {
-            Self::default()
+        let mut cfg = match read_config_file_bounded(path)? {
+            Some(content) => toml::from_str(&content)
+                .with_context(|| format!("failed to parse TOML config {}", path.display()))?,
+            None => Self::default(),
         };
         cfg.detection.pinned_regions = regions
             .iter()
             .map(|r| [r.x, r.y, r.width as i32, r.height as i32])
             .collect();
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-
         let serialized = toml::to_string_pretty(&cfg)
             .context("failed to serialize config with pinned_regions")?;
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.toml");
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        atomic_write_private(path, serialized.as_bytes())
+    }
 
-        let write_result = (|| -> Result<()> {
-            let mut file = fs::File::create(&tmp_path).with_context(|| {
-                format!("failed to create temporary config {}", tmp_path.display())
-            })?;
-            file.write_all(serialized.as_bytes()).with_context(|| {
-                format!("failed to write temporary config {}", tmp_path.display())
-            })?;
-            file.sync_all().with_context(|| {
-                format!("failed to sync temporary config {}", tmp_path.display())
-            })?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        fs::rename(&tmp_path, path).with_context(|| {
-            let _ = fs::remove_file(&tmp_path);
-            format!(
-                "failed to atomically replace {} with {}",
-                path.display(),
-                tmp_path.display()
-            )
-        })?;
-        Ok(())
+    /// Persists updated `custom_blocklist` terms atomically with `0o600` permissions into the TOML
+    /// config file at `path`.
+    #[allow(dead_code)]
+    pub fn save_custom_blocklist(path: &Path, words: &[String]) -> Result<()> {
+        let mut cfg = match read_config_file_bounded(path)? {
+            Some(content) => toml::from_str(&content)
+                .with_context(|| format!("failed to parse TOML config {}", path.display()))?,
+            None => Self::default(),
+        };
+        cfg.detection.custom_blocklist = words.to_vec();
+        let serialized = toml::to_string_pretty(&cfg)
+            .context("failed to serialize config with custom_blocklist")?;
+        atomic_write_private(path, serialized.as_bytes())
     }
 
     /// Parses panic mode (`blackout` vs `freeze`).
@@ -569,7 +757,24 @@ impl AppConfig {
     }
 }
 
-fn compute_notification_rect(
+/// Computes the default OS notification corner mask rectangle (`420x180`, clamped to the frame)
+/// for `corner` on a frame of `(frame_width, frame_height)`.
+pub fn notification_rect_for_corner(
+    corner: NotificationCorner,
+    frame_width: u32,
+    frame_height: u32,
+) -> Rect {
+    compute_notification_rect(
+        corner,
+        DEFAULT_NOTIF_WIDTH,
+        DEFAULT_NOTIF_HEIGHT,
+        frame_width,
+        frame_height,
+    )
+}
+
+/// Computes an OS notification corner mask rectangle of dimensions `(w, h)` clamped to `(frame_w, frame_h)`.
+pub fn compute_notification_rect(
     corner: NotificationCorner,
     w: u32,
     h: u32,

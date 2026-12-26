@@ -1,11 +1,121 @@
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use sha2::{Digest, Sha256};
 
 use crate::error::DetectError;
+
+/// Safety slack above `ModelSpec::approx_bytes` for model downloads and verified loads (5 MiB).
+const MODEL_SIZE_SLACK_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Returns the hard maximum allowed file size for `spec`.
+pub(crate) const fn max_model_bytes(spec: &ModelSpec) -> u64 {
+    spec.approx_bytes.saturating_add(MODEL_SIZE_SLACK_BYTES)
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        0o100_000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        0o400_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+fn reject_if_symlink(path: &Path) -> Result<(), DetectError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                Err(DetectError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to follow symlink at {}", path.display()),
+                )))
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(DetectError::Io(err)),
+    }
+}
+
+fn open_regular_file_nofollow(path: &Path) -> Result<File, DetectError> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(DetectError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to follow symlink at {}", path.display()),
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(DetectError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected regular file at {}", path.display()),
+        )));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(unix_o_nofollow());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(DetectError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("opened path is not a regular file: {}", path.display()),
+        )));
+    }
+    Ok(file)
+}
 
 /// Descriptor for a locally stored ML model with a pinned SHA-256 digest.
 #[derive(Debug, Clone, Copy)]
@@ -73,30 +183,157 @@ pub fn default_models_dir() -> PathBuf {
 
 /// Computes the hex-encoded lowercase SHA-256 digest of a file on disk.
 pub fn compute_file_sha256(path: &Path) -> Result<String, DetectError> {
-    let mut file = File::open(path)?;
+    compute_file_sha256_capped(path, None)
+}
+
+fn compute_file_sha256_capped(path: &Path, max_bytes: Option<u64>) -> Result<String, DetectError> {
+    let file = open_regular_file_nofollow(path)?;
+    if let Some(limit) = max_bytes {
+        let file_len = file.metadata()?.len();
+        if file_len > limit {
+            return Err(DetectError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "file {} exceeds maximum allowed size of {} bytes",
+                    path.display(),
+                    limit
+                ),
+            )));
+        }
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    match max_bytes {
+        Some(limit) => {
+            let mut reader = file.take(limit.saturating_add(1));
+            let mut total = 0u64;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total.saturating_add(n as u64);
+                if total > limit {
+                    return Err(DetectError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "file {} exceeds maximum allowed size of {} bytes",
+                            path.display(),
+                            limit
+                        ),
+                    )));
+                }
+                hasher.update(&buf[..n]);
+            }
         }
-        hasher.update(&buf[..n]);
+        None => {
+            let mut reader = file;
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        }
     }
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Verifies a single model file against its pinned SHA-256 digest.
-pub fn verify_model(models_dir: &Path, spec: ModelSpec) -> Result<ModelCheckResult, DetectError> {
-    let path = models_dir.join(spec.filename);
-    if !path.exists() {
-        return Ok(ModelCheckResult {
-            spec,
-            path,
-            state: ModelVerificationState::Missing,
+/// Reads a pinned model file ONCE into memory without following symlinks, enforces the
+/// hard size cap (`approx_bytes + 5 MiB`), verifies its SHA-256 digest over those exact bytes,
+/// and returns the verified byte buffer (eliminating verify-to-load TOCTOU races).
+pub fn load_verified_model_bytes(spec: &ModelSpec, dir: &Path) -> Result<Vec<u8>, DetectError> {
+    let path = dir.join(spec.filename);
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DetectError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to follow symlinked models dir {}", dir.display()),
+                )));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(DetectError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("models dir is not a directory: {}", dir.display()),
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(DetectError::ModelMissing { path });
+        }
+        Err(err) => return Err(DetectError::Io(err)),
+    }
+
+    let file = match open_regular_file_nofollow(&path) {
+        Ok(f) => f,
+        Err(DetectError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(DetectError::ModelMissing { path });
+        }
+        Err(err) => return Err(err),
+    };
+
+    let max_bytes = max_model_bytes(spec);
+    let file_len = file.metadata()?.len();
+    if file_len > max_bytes {
+        return Err(DetectError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "model {} exceeds maximum allowed size of {} bytes",
+                spec.name, max_bytes
+            ),
+        )));
+    }
+
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(DetectError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "model {} exceeds maximum allowed size of {} bytes",
+                spec.name, max_bytes
+            ),
+        )));
+    }
+
+    let actual = hex::encode(Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(spec.sha256) {
+        return Err(DetectError::ChecksumMismatch {
+            name: spec.name.to_string(),
+            expected: spec.sha256.to_string(),
+            actual,
         });
     }
-    let actual = compute_file_sha256(&path)?;
+
+    Ok(bytes)
+}
+
+/// Verifies a single model file against its pinned SHA-256 digest.
+pub fn verify_model(models_dir: &Path, spec: ModelSpec) -> Result<ModelCheckResult, DetectError> {
+    reject_if_symlink(models_dir)?;
+    let path = models_dir.join(spec.filename);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DetectError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to verify symlinked model at {}", path.display()),
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(ModelCheckResult {
+                spec,
+                path,
+                state: ModelVerificationState::Missing,
+            });
+        }
+        Err(err) => return Err(DetectError::Io(err)),
+    }
+    let actual = compute_file_sha256_capped(&path, Some(max_model_bytes(&spec)))?;
     let state = if actual.eq_ignore_ascii_case(spec.sha256) {
         ModelVerificationState::Verified
     } else {
@@ -123,42 +360,95 @@ pub fn download_all_models(
     force: bool,
 ) -> Result<Vec<ModelCheckResult>, DetectError> {
     use std::io::Write;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    reject_if_symlink(models_dir)?;
     fs::create_dir_all(models_dir)?;
+    reject_if_symlink(models_dir)?;
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(180)))
+        .build()
+        .into();
+
     let mut results = Vec::with_capacity(DEFAULT_OCR_MODELS.len());
 
-    for &spec in DEFAULT_OCR_MODELS {
+    for (idx, &spec) in DEFAULT_OCR_MODELS.iter().enumerate() {
+        let target_path = models_dir.join(spec.filename);
+        reject_if_symlink(&target_path)?;
+
         let existing = verify_model(models_dir, spec)?;
         if !force && existing.state == ModelVerificationState::Verified {
             results.push(existing);
             continue;
         }
 
-        let target_path = models_dir.join(spec.filename);
-        let tmp_path = models_dir.join(format!("{}.tmp", spec.filename));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp_path = models_dir.join(format!(
+            "{}.tmp.{}.{}.{}",
+            spec.filename,
+            std::process::id(),
+            nanos,
+            idx
+        ));
 
-        let response = ureq::get(spec.url)
+        let response = agent
+            .get(spec.url)
             .call()
             .map_err(|e| DetectError::Download {
                 name: spec.name.to_string(),
                 reason: e.to_string(),
             })?;
 
-        let mut reader = response.into_body().into_reader();
-        let mut tmp_file = File::create(&tmp_path)?;
+        let max_bytes = max_model_bytes(&spec);
+        let mut reader = response
+            .into_body()
+            .into_reader()
+            .take(max_bytes.saturating_add(1));
+
+        let mut tmp_opts = OpenOptions::new();
+        tmp_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            tmp_opts.mode(0o600).custom_flags(unix_o_nofollow());
+        }
+        let mut tmp_file = tmp_opts.open(&tmp_path)?;
+
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 64 * 1024];
+        let mut total_bytes = 0u64;
 
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let stream_result: Result<(), DetectError> = (|| {
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > max_bytes {
+                    return Err(DetectError::Download {
+                        name: spec.name.to_string(),
+                        reason: format!("download exceeded hard size limit of {} bytes", max_bytes),
+                    });
+                }
+                hasher.update(&buf[..n]);
+                tmp_file.write_all(&buf[..n])?;
             }
-            hasher.update(&buf[..n]);
-            tmp_file.write_all(&buf[..n])?;
-        }
-        tmp_file.flush()?;
+            tmp_file.flush()?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+
         drop(tmp_file);
+        if let Err(err) = stream_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
 
         let actual = hex::encode(hasher.finalize());
         if !actual.eq_ignore_ascii_case(spec.sha256) {
@@ -170,7 +460,14 @@ pub fn download_all_models(
             });
         }
 
-        fs::rename(&tmp_path, &target_path)?;
+        if let Err(err) = reject_if_symlink(&target_path).and_then(|()| {
+            fs::rename(&tmp_path, &target_path)?;
+            Ok(())
+        }) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
         results.push(ModelCheckResult {
             spec,
             path: target_path,

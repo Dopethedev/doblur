@@ -1,16 +1,18 @@
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use doblur_core::{Frame, PanicController, RedactionEngine};
+use doblur_core::{DetectionCategory, Frame, FrameDetector, PanicController, RedactionEngine};
 use doblur_detect::{
     default_models_dir, render_synthetic_terminal_frame, verify_all_models, BitmapOcrBackend,
     LayeredDetector, ModelVerificationState, SecretClassifier,
 };
 use doblur_platform::run_platform_diagnostics;
+use zeroize::Zeroizing;
 
-use crate::config::{default_config_path, AppConfig, MaskStyleArg, ProfileName};
+use crate::config::{default_config_path, AppConfig, MaskStyleArg, ProfileName, MAX_CONFIG_BYTES};
 use crate::session::build_live_detector;
 
 /// Executes `doblur doctor`: checks OS capture permissions, window inspection, local OCR
@@ -193,7 +195,8 @@ pub fn run_test_image(
         );
     }
 
-    let detector = build_live_detector(&cfg, use_bitmap)?;
+    let built = build_live_detector(&cfg, use_bitmap)?;
+    let detector: Arc<dyn FrameDetector> = built.detector;
     let mut pipeline_cfg = cfg.build_pipeline_config(w, h, mask_override, None, false);
     // Allow generous timeout for cold single-image CLI runs (debug builds of neural OCR can take >250 ms).
     pipeline_cfg.detect_timeout = std::time::Duration::from_secs(30);
@@ -241,5 +244,146 @@ pub fn run_test_image(
         );
     }
 
+    Ok(())
+}
+
+/// Privacy-safe summary produced by `doblur test-text` (contains only redacted text & counts).
+#[derive(Debug, Clone)]
+pub struct TestTextReport {
+    pub redacted: String,
+    pub total_matches: usize,
+    pub category_counts: Vec<(DetectionCategory, usize)>,
+}
+
+/// Builds a built-in synthetic multi-secret canary payload for `doblur test-text --canary`.
+///
+/// All synthetic tokens are constructed via `concat!()` so static repository scanners never
+/// flag them as live credentials, and the buffer is wrapped in `Zeroizing<String>`.
+pub fn build_canary_text() -> Zeroizing<String> {
+    let lines = [
+        concat!(
+            "OPENAI_API_KEY=",
+            "sk-proj-",
+            "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        ),
+        concat!("AWS_ACCESS_KEY_ID=", "AKIA", "IOSFODNN7EXAMPLE"),
+        concat!(
+            "GITHUB_TOKEN=",
+            "ghp_",
+            "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789"
+        ),
+        concat!(
+            "JWT=",
+            "eyJhbGciOiJIUzI1NiJ9.",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        ),
+        concat!(
+            "DATABASE_URL=postgres://",
+            "admin:superSecretPass99",
+            "@db.prod.internal:5432/app"
+        ),
+        "Contact: alice.dev@example.com",
+        concat!("Card: ", "4111-1111-", "1111-1111"),
+        concat!("-----BEGIN RSA ", "PRIVATE KEY-----"),
+        "const SAFE_PORT: u16 = 8080;",
+    ];
+    Zeroizing::new(lines.join("\n"))
+}
+
+/// Evaluates `input` using `SecretClassifier` + `LayeredDetector::scan_text_redacted` and returns
+/// ONLY the redacted output and per-category hit counts (never echoes raw secret spans).
+pub fn evaluate_text_redaction(input: &str, cfg: &AppConfig) -> Result<TestTextReport> {
+    let classifier = SecretClassifier::new(cfg.build_secret_rules())?;
+    let detector = LayeredDetector::new(classifier, None, None);
+    let (redacted, matched_categories) = detector.scan_text_redacted(input);
+
+    let mut counts_by_idx = [0usize; DetectionCategory::ALL.len()];
+    for cat in &matched_categories {
+        if let Some(slot) = counts_by_idx.get_mut(cat.index()) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let category_counts: Vec<(DetectionCategory, usize)> = DetectionCategory::ALL
+        .iter()
+        .copied()
+        .filter_map(|cat| {
+            let n = counts_by_idx[cat.index()];
+            (n > 0).then_some((cat, n))
+        })
+        .collect();
+
+    Ok(TestTextReport {
+        redacted,
+        total_matches: matched_categories.len(),
+        category_counts,
+    })
+}
+
+/// Executes `doblur test-text`: tests secret classification rules on synthetic canary, stdin, or
+/// CLI text, printing ONLY redacted output and per-category counts.
+pub fn run_test_text(
+    config_path: Option<&Path>,
+    profile: Option<ProfileName>,
+    canary: bool,
+    from_stdin: bool,
+    expect_redacted: bool,
+    text: Option<String>,
+) -> Result<()> {
+    let mut cfg = AppConfig::load(config_path)?;
+    if let Some(p) = profile {
+        cfg.apply_profile(p);
+    }
+
+    let input: Zeroizing<String> = if canary {
+        build_canary_text()
+    } else if from_stdin {
+        let mut buf = Zeroizing::new(Vec::new());
+        io::stdin()
+            .lock()
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .context("failed to read input from stdin")?;
+        if buf.len() as u64 > MAX_CONFIG_BYTES {
+            anyhow::bail!("stdin input exceeds maximum allowed size of 1 MiB");
+        }
+        let s = String::from_utf8(std::mem::take(&mut *buf))
+            .context("stdin input is not valid UTF-8")?;
+        Zeroizing::new(s)
+    } else if let Some(raw) = text {
+        Zeroizing::new(raw)
+    } else {
+        anyhow::bail!("provide TEXT, `--canary`, or `--stdin`")
+    };
+
+    let report = evaluate_text_redaction(&input, &cfg)?;
+    // Explicitly drop `input` before printing so raw secret text is zeroized immediately.
+    drop(input);
+
+    println!("{}", report.redacted);
+    if report.category_counts.is_empty() {
+        println!(
+            "\nSummary (profile={}): 0 secret(s) redacted",
+            cfg.active_profile.as_str()
+        );
+    } else {
+        let breakdown: Vec<String> = report
+            .category_counts
+            .iter()
+            .map(|(cat, count)| format!("{cat:?}: {count}"))
+            .collect();
+        println!(
+            "\nSummary (profile={}): {} secret(s) redacted [{}]",
+            cfg.active_profile.as_str(),
+            report.total_matches,
+            breakdown.join(", ")
+        );
+    }
+
+    if expect_redacted && report.total_matches == 0 {
+        anyhow::bail!(
+            "expected at least one secret to be redacted (`--expect-redacted`), but matched 0"
+        );
+    }
     Ok(())
 }

@@ -60,11 +60,12 @@ mod enabled {
     use doblur_core::{Frame, Rect};
     use ort::logging::LogLevel;
     use ort::session::Session;
-    use ort::value::Tensor;
-    use zeroize::Zeroizing;
+    use ort::value::TensorRef;
+    use zeroize::{Zeroize, Zeroizing};
 
     use super::GpuProviderKind;
     use crate::error::DetectError;
+    use crate::models::{load_verified_model_bytes, OCR_DETECTION_MODEL, OCR_RECOGNITION_MODEL};
     use crate::ocr::{
         extract_normalized_tile_rgb, merge_vertical_band_lines, select_ocrs_downscale,
         stitch_horizontal_tile_lines, OcrBackend, RecognizedChar, RecognizedLine,
@@ -143,29 +144,24 @@ mod enabled {
     }
 
     impl OrtGpuOcrBackend {
-        /// Loads the SHA-256-verified `text-detection.onnx` and `text-recognition.onnx` models
-        /// onto the highest-priority available GPU execution provider.
-        pub fn load_from_files(
-            detection_model_path: &Path,
-            recognition_model_path: &Path,
-        ) -> Result<Self, DetectError> {
-            if !detection_model_path.exists() {
-                return Err(DetectError::ModelMissing {
-                    path: detection_model_path.to_path_buf(),
-                });
-            }
-            if !recognition_model_path.exists() {
-                return Err(DetectError::ModelMissing {
-                    path: recognition_model_path.to_path_buf(),
-                });
-            }
+        /// Loads and cryptographically verifies `text-detection.onnx` and `text-recognition.onnx`
+        /// from `models_dir` in a single TOCTOU-free read, committing sessions directly from
+        /// the verified in-memory bytes.
+        pub fn from_model_dir_verified(models_dir: &Path) -> Result<Self, DetectError> {
+            let det_bytes = load_verified_model_bytes(&OCR_DETECTION_MODEL, models_dir)?;
+            let rec_bytes = load_verified_model_bytes(&OCR_RECOGNITION_MODEL, models_dir)?;
+            Self::load_from_bytes(&det_bytes, &rec_bytes)
+        }
 
+        /// Loads ONNX Runtime sessions directly from verified in-memory model bytes onto the
+        /// highest-priority available GPU execution provider.
+        pub fn load_from_bytes(det_bytes: &[u8], rec_bytes: &[u8]) -> Result<Self, DetectError> {
             let env = get_or_init_ort_env()?;
 
             let (det_session, det_provider) =
-                load_session_with_best_ep(&env, detection_model_path, "det")?;
+                load_session_from_bytes_with_best_ep(&env, det_bytes, "det")?;
             let (rec_session, rec_provider) =
-                load_session_with_best_ep(&env, recognition_model_path, "rec")?;
+                load_session_from_bytes_with_best_ep(&env, rec_bytes, "rec")?;
 
             let provider = if det_provider == rec_provider {
                 det_provider
@@ -192,6 +188,28 @@ mod enabled {
                 provider,
                 alphabet: OCRS_ALPHABET.chars().collect(),
             })
+        }
+
+        /// Loads `text-detection.onnx` and `text-recognition.onnx` from file paths
+        /// onto the highest-priority available GPU execution provider.
+        pub fn load_from_files(
+            detection_model_path: &Path,
+            recognition_model_path: &Path,
+        ) -> Result<Self, DetectError> {
+            if !detection_model_path.exists() {
+                return Err(DetectError::ModelMissing {
+                    path: detection_model_path.to_path_buf(),
+                });
+            }
+            if !recognition_model_path.exists() {
+                return Err(DetectError::ModelMissing {
+                    path: recognition_model_path.to_path_buf(),
+                });
+            }
+
+            let det_bytes = std::fs::read(detection_model_path)?;
+            let rec_bytes = std::fs::read(recognition_model_path)?;
+            Self::load_from_bytes(&det_bytes, &rec_bytes)
         }
 
         /// Returns the active hardware execution provider.
@@ -224,11 +242,11 @@ mod enabled {
                     .map_err(|_| DetectError::Ocr("det_session mutex poisoned".to_string()))?;
 
                 for (tile_idx, &tile) in plan.tiles.iter().enumerate() {
-                    let (rgb, dst_w_u32, dst_h_u32) =
+                    let (rgb, dst_w_u32, dst_h_u32, has_text_contrast) =
                         extract_normalized_tile_rgb(frame, tile, downscale);
                     let tile_w = dst_w_u32 as usize;
                     let tile_h = dst_h_u32 as usize;
-                    if tile_w < 4 || tile_h < 4 {
+                    if !has_text_contrast || tile_w < 4 || tile_h < 4 {
                         prepared_tiles.push(PreparedTile {
                             tile,
                             tile_w: 0,
@@ -244,7 +262,7 @@ mod enabled {
                     let det_buf =
                         Zeroizing::new(preprocess_det_ocrs(&gray, tile_w, tile_h, in_w, in_h));
                     let det_tensor =
-                        Tensor::from_array(([1usize, 1, in_h, in_w], det_buf.to_vec()))
+                        TensorRef::from_array_view(([1usize, 1, in_h, in_w], det_buf.as_slice()))
                             .map_err(|e| DetectError::Ocr(e.to_string()))?;
 
                     let outputs = det
@@ -344,9 +362,9 @@ mod enabled {
                             );
                         }
 
-                        let rec_tensor = Tensor::from_array((
+                        let rec_tensor = TensorRef::from_array_view((
                             [batch_size, 1usize, rec_h, bucket_w],
-                            batch_buf.to_vec(),
+                            batch_buf.as_slice(),
                         ))
                         .map_err(|e| DetectError::Ocr(e.to_string()))?;
 
@@ -608,9 +626,9 @@ mod enabled {
     }
 
     #[allow(clippy::vec_init_then_push, unused_mut)]
-    fn load_session_with_best_ep(
+    fn load_session_from_bytes_with_best_ep(
         env: &ort::environment::Environment,
-        model_path: &Path,
+        raw_bytes: &[u8],
         label: &str,
     ) -> Result<(Session, GpuProviderKind), DetectError> {
         let mut candidates: Vec<(GpuProviderKind, ort::ep::ExecutionProviderDispatch)> = Vec::new();
@@ -638,9 +656,7 @@ mod enabled {
         ));
 
         let patched_bytes = if !candidates.is_empty() {
-            std::fs::read(model_path)
-                .ok()
-                .and_then(|raw| patch_onnx_opset_for_gpu(&raw))
+            patch_onnx_opset_for_gpu(raw_bytes)
         } else {
             None
         };
@@ -658,13 +674,13 @@ mod enabled {
                         Session::builder(env)
                             .and_then(|b| b.with_log_level(LogLevel::Warning).map_err(|e| e.into()))
                             .and_then(|b| b.with_execution_providers([ep]).map_err(|e| e.into()))
-                            .and_then(|mut b| b.commit_from_file(model_path))
+                            .and_then(|mut b| b.commit_from_memory(raw_bytes))
                     })
             } else {
                 Session::builder(env)
                     .and_then(|b| b.with_log_level(LogLevel::Warning).map_err(|e| e.into()))
                     .and_then(|b| b.with_execution_providers([ep]).map_err(|e| e.into()))
-                    .and_then(|mut b| b.commit_from_file(model_path))
+                    .and_then(|mut b| b.commit_from_memory(raw_bytes))
             };
 
             match attempt {
@@ -686,7 +702,7 @@ mod enabled {
             .map_err(|e| DetectError::Ocr(e.to_string()))?
             .with_execution_providers([ort::ep::CPU::default().build()])
             .map_err(|e| DetectError::Ocr(e.to_string()))?
-            .commit_from_file(model_path)
+            .commit_from_memory(raw_bytes)
             .map_err(|e| {
                 DetectError::Ocr(format!("ONNX Runtime failed to load {label} model: {e}"))
             })?;
@@ -1141,6 +1157,14 @@ mod enabled {
             });
         }
 
+        // Zeroize temporary decoded character buffer before returning.
+        for (t, ch) in &mut emitted {
+            t.zeroize();
+            *ch = '\0';
+            std::hint::black_box(&*ch);
+        }
+        emitted.clear();
+
         RecognizedLine::from_chars(chars)
     }
 
@@ -1328,6 +1352,20 @@ pub struct OrtGpuOcrBackend;
 #[cfg(not(feature = "gpu-ocr"))]
 impl OrtGpuOcrBackend {
     /// Returns an actionable error explaining how to compile with GPU OCR acceleration.
+    pub fn from_model_dir_verified(_models_dir: &Path) -> Result<Self, DetectError> {
+        Err(DetectError::Ocr(
+            "doblur was built without `--features gpu-ocr` (rebuild with `--features gpu-cuda`, `--features gpu-coreml`, or `--features gpu-directml`)".to_string(),
+        ))
+    }
+
+    /// Returns an actionable error explaining how to compile with GPU OCR acceleration.
+    pub fn load_from_bytes(_det_bytes: &[u8], _rec_bytes: &[u8]) -> Result<Self, DetectError> {
+        Err(DetectError::Ocr(
+            "doblur was built without `--features gpu-ocr` (rebuild with `--features gpu-cuda`, `--features gpu-coreml`, or `--features gpu-directml`)".to_string(),
+        ))
+    }
+
+    /// Returns an actionable error explaining how to compile with GPU OCR acceleration.
     pub fn load_from_files(
         _detection_model_path: &Path,
         _recognition_model_path: &Path,
@@ -1335,6 +1373,11 @@ impl OrtGpuOcrBackend {
         Err(DetectError::Ocr(
             "doblur was built without `--features gpu-ocr` (rebuild with `--features gpu-cuda`, `--features gpu-coreml`, or `--features gpu-directml`)".to_string(),
         ))
+    }
+
+    /// Returns the fallback execution provider kind.
+    pub fn provider(&self) -> GpuProviderKind {
+        GpuProviderKind::OrtCpu
     }
 }
 

@@ -13,6 +13,7 @@
 
 use std::env;
 use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -373,11 +374,10 @@ impl PersistentShmBuffer {
         let tight_row = width * 4;
 
         let mut rgba = if stride == tight_row {
-            let mut buf = acquire_rgba_vec(tight_row * height, frame_pool);
-            if let Err(e) = self.file.read_exact_at(&mut buf, 0) {
-                buf.zeroize();
-                return Err(format!("SHM read_exact_at failed: {e}"));
-            }
+            let mut buf = Zeroizing::new(acquire_rgba_vec(tight_row * height, frame_pool));
+            self.file
+                .read_exact_at(&mut buf, 0)
+                .map_err(|e| format!("SHM read_exact_at failed: {e}"))?;
             buf
         } else {
             // Stride-padded scratch buffer is wrapped in Zeroizing so raw pixels are wiped
@@ -386,7 +386,7 @@ impl PersistentShmBuffer {
             self.file
                 .read_exact_at(&mut raw, 0)
                 .map_err(|e| format!("SHM read_exact_at failed: {e}"))?;
-            let mut packed = acquire_rgba_vec(tight_row * height, frame_pool);
+            let mut packed = Zeroizing::new(acquire_rgba_vec(tight_row * height, frame_pool));
             let y_invert_fast = matches!(transform, Transform::Flipped180);
             for y in 0..height {
                 let src_y = if y_invert_fast { height - 1 - y } else { y };
@@ -395,16 +395,13 @@ impl PersistentShmBuffer {
                 dst.copy_from_slice(src);
             }
             drop(raw);
-            if let Err(err) = convert_pixel_format_in_place(&mut packed, self.spec.format) {
-                packed.zeroize();
-                return Err(err);
-            }
+            convert_pixel_format_in_place(&mut packed, self.spec.format)?;
             let remaining_transform = if y_invert_fast {
                 Transform::Normal
             } else {
                 transform
             };
-            let (out_w, out_h, out_rgba) = apply_buffer_transform(
+            let (out_w, out_h, mut out_rgba) = apply_buffer_transform(
                 packed,
                 self.spec.width,
                 self.spec.height,
@@ -414,16 +411,13 @@ impl PersistentShmBuffer {
             return Ok(CapturedRawFrame {
                 width: out_w,
                 height: out_h,
-                rgba: out_rgba,
+                rgba: std::mem::take(&mut *out_rgba),
             });
         };
 
-        if let Err(err) = convert_pixel_format_in_place(&mut rgba, self.spec.format) {
-            rgba.zeroize();
-            return Err(err);
-        }
+        convert_pixel_format_in_place(&mut rgba, self.spec.format)?;
 
-        let (out_w, out_h, out_rgba) = apply_buffer_transform(
+        let (out_w, out_h, mut out_rgba) = apply_buffer_transform(
             rgba,
             self.spec.width,
             self.spec.height,
@@ -433,7 +427,7 @@ impl PersistentShmBuffer {
         Ok(CapturedRawFrame {
             width: out_w,
             height: out_h,
-            rgba: out_rgba,
+            rgba: std::mem::take(&mut *out_rgba),
         })
     }
 }
@@ -442,6 +436,23 @@ impl Drop for PersistentShmBuffer {
     fn drop(&mut self) {
         self.buffer.destroy();
         self.pool.destroy();
+
+        // Overwrite the in-RAM memfd with zeros before truncating and closing
+        // so unredacted desktop pixels do not linger in freed kernel pages.
+        if let Some(total_len) = self.spec.byte_len() {
+            if self.file.seek(SeekFrom::Start(0)).is_ok() {
+                static ZERO_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+                let mut remaining = total_len;
+                while remaining > 0 {
+                    let n = remaining.min(ZERO_CHUNK.len());
+                    if self.file.write_all(&ZERO_CHUNK[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+            }
+        }
+        let _ = self.file.set_len(0);
     }
 }
 
@@ -455,12 +466,12 @@ fn acquire_rgba_vec(byte_len: usize, frame_pool: Option<&FramePool>) -> Vec<u8> 
 
 /// Normalizes a tightly-packed RGBA8 buffer with compositor `transform` back to upright `Normal`.
 fn apply_buffer_transform(
-    mut src: Vec<u8>,
+    mut src: Zeroizing<Vec<u8>>,
     width: u32,
     height: u32,
     transform: Transform,
     frame_pool: Option<&FramePool>,
-) -> (u32, u32, Vec<u8>) {
+) -> (u32, u32, Zeroizing<Vec<u8>>) {
     let w = width as usize;
     let h = height as usize;
     let row = w * 4;
@@ -495,7 +506,7 @@ fn apply_buffer_transform(
         Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => {
             let dst_w = h;
             let dst_h = w;
-            let mut dst = acquire_rgba_vec(dst_w * dst_h * 4, frame_pool);
+            let mut dst = Zeroizing::new(acquire_rgba_vec(dst_w * dst_h * 4, frame_pool));
             for by in 0..h {
                 for bx in 0..w {
                     let (nx, ny) = match transform {
@@ -512,10 +523,9 @@ fn apply_buffer_transform(
             }
             // Securely wipe pre-transform pixel buffer (and recycle if pool matches).
             if let Some(pool) = frame_pool {
-                pool.release_vec(src);
-            } else {
-                src.zeroize();
+                pool.release_vec(std::mem::take(&mut *src));
             }
+            // Otherwise `src` is a `Zeroizing<Vec<u8>>` and is wiped automatically on drop.
             (height, width, dst)
         }
         _ => (width, height, src),
@@ -1279,21 +1289,25 @@ mod tests {
         let d = [40u8, 0, 0, 255];
         let make = || [a, b, c, d].concat();
 
-        let (w, h, yinv) = apply_buffer_transform(make(), 2, 2, Transform::Flipped180, None);
+        let (w, h, yinv) =
+            apply_buffer_transform(Zeroizing::new(make()), 2, 2, Transform::Flipped180, None);
         assert_eq!((w, h), (2, 2));
-        assert_eq!(yinv, [c, d, a, b].concat());
+        assert_eq!(&*yinv, &[c, d, a, b].concat());
 
-        let (w, h, flip) = apply_buffer_transform(make(), 2, 2, Transform::Flipped, None);
+        let (w, h, flip) =
+            apply_buffer_transform(Zeroizing::new(make()), 2, 2, Transform::Flipped, None);
         assert_eq!((w, h), (2, 2));
-        assert_eq!(flip, [b, a, d, c].concat());
+        assert_eq!(&*flip, &[b, a, d, c].concat());
 
-        let (w, h, rot180) = apply_buffer_transform(make(), 2, 2, Transform::_180, None);
+        let (w, h, rot180) =
+            apply_buffer_transform(Zeroizing::new(make()), 2, 2, Transform::_180, None);
         assert_eq!((w, h), (2, 2));
-        assert_eq!(rot180, [d, c, b, a].concat());
+        assert_eq!(&*rot180, &[d, c, b, a].concat());
 
         // 2x1 -> rotated 90° becomes 1x2
-        let (w, h, rot90) = apply_buffer_transform([a, b].concat(), 2, 1, Transform::_90, None);
+        let (w, h, rot90) =
+            apply_buffer_transform(Zeroizing::new([a, b].concat()), 2, 1, Transform::_90, None);
         assert_eq!((w, h), (1, 2));
-        assert_eq!(rot90, [a, b].concat());
+        assert_eq!(&*rot90, &[a, b].concat());
     }
 }

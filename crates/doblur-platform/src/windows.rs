@@ -17,6 +17,9 @@ impl WindowInspector for XcapWindowInspector {
         monitor_origin: (i32, i32),
     ) -> Result<Vec<VisibleWindow>, PlatformError> {
         #[cfg(target_os = "linux")]
+        let mut niri_err: Option<String> = None;
+
+        #[cfg(target_os = "linux")]
         if let Some(socket_path) = std::env::var_os("NIRI_SOCKET").filter(|v| !v.is_empty()) {
             match niri_ipc::query_visible_windows(
                 std::path::Path::new(&socket_path),
@@ -28,13 +31,25 @@ impl WindowInspector for XcapWindowInspector {
                         error = %err,
                         "niri IPC window enumeration failed; falling back to xcap"
                     );
+                    niri_err = Some(err);
                 }
             }
         }
 
-        let windows = Window::all().map_err(|e| PlatformError::WindowInspectionFailed {
-            message: e.to_string(),
-        })?;
+        let windows = match Window::all() {
+            Ok(w) => w,
+            Err(e) => {
+                #[cfg(target_os = "linux")]
+                if let Some(err) = niri_err {
+                    return Err(PlatformError::WindowInspectionFailed {
+                        message: format!("niri IPC failed ({err}) and xcap fallback failed: {e}"),
+                    });
+                }
+                return Err(PlatformError::WindowInspectionFailed {
+                    message: e.to_string(),
+                });
+            }
+        };
 
         let (ox, oy) = monitor_origin;
         let mut visible = Vec::with_capacity(windows.len());
@@ -81,6 +96,17 @@ impl WindowInspector for XcapWindowInspector {
             });
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(err) = niri_err {
+            if visible.is_empty() {
+                return Err(PlatformError::WindowInspectionFailed {
+                    message: format!(
+                        "niri IPC failed ({err}) and xcap fallback returned 0 visible windows"
+                    ),
+                });
+            }
+        }
+
         Ok(visible)
     }
 
@@ -96,15 +122,19 @@ impl WindowInspector for XcapWindowInspector {
 #[cfg(target_os = "linux")]
 mod niri_ipc {
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader, Write};
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::time::Duration;
 
     use doblur_core::{Rect, VisibleWindow};
     use serde::Deserialize;
+    use zeroize::Zeroizing;
 
     const IPC_TIMEOUT: Duration = Duration::from_millis(50);
+    const MAX_IPC_LINE_BYTES: u64 = 2 * 1024 * 1024;
 
     #[derive(Deserialize)]
     struct Reply<T> {
@@ -168,7 +198,44 @@ mod niri_ipc {
         scale: f64,
     }
 
-    fn request_line(socket_path: &Path, request: &[u8]) -> Result<String, String> {
+    fn validate_socket_path(socket_path: &Path) -> Result<(), String> {
+        let meta = fs::symlink_metadata(socket_path)
+            .map_err(|e| format!("niri socket metadata check failed: {e}"))?;
+        if !meta.file_type().is_socket() {
+            return Err("niri IPC path is not a Unix domain socket".to_string());
+        }
+        let current_uid = rustix::process::getuid().as_raw();
+        if meta.uid() != current_uid {
+            return Err(format!(
+                "niri IPC socket uid {} does not match current user uid {current_uid}",
+                meta.uid()
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_bounded_line<R: Read>(stream: R) -> Result<Zeroizing<String>, String> {
+        let mut line = Zeroizing::new(String::new());
+        let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES + 1));
+        let bytes_read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("niri read failed: {e}"))?;
+        if bytes_read == 0 || line.is_empty() {
+            return Err("niri IPC returned empty reply".to_string());
+        }
+        if (bytes_read as u64) > MAX_IPC_LINE_BYTES || (line.len() as u64) > MAX_IPC_LINE_BYTES {
+            return Err(format!(
+                "niri IPC reply exceeded maximum allowed size ({MAX_IPC_LINE_BYTES} bytes)"
+            ));
+        }
+        if !line.ends_with('\n') {
+            return Err("niri IPC reply was truncated or missing trailing newline".to_string());
+        }
+        Ok(line)
+    }
+
+    fn request_line(socket_path: &Path, request: &[u8]) -> Result<Zeroizing<String>, String> {
+        validate_socket_path(socket_path)?;
         let mut stream =
             UnixStream::connect(socket_path).map_err(|e| format!("niri connect failed: {e}"))?;
         let _ = stream.set_read_timeout(Some(IPC_TIMEOUT));
@@ -178,15 +245,7 @@ mod niri_ipc {
             .map_err(|e| format!("niri write failed: {e}"))?;
         let _ = stream.flush();
 
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("niri read failed: {e}"))?;
-        if line.is_empty() {
-            return Err("niri IPC returned empty reply".to_string());
-        }
-        Ok(line)
+        read_bounded_line(stream)
     }
 
     pub(super) fn query_visible_windows(
@@ -196,7 +255,12 @@ mod niri_ipc {
         let ws_line = request_line(socket_path, b"\"Workspaces\"\n")?;
         let win_line = request_line(socket_path, b"\"Windows\"\n")?;
         let out_line = request_line(socket_path, b"\"Outputs\"\n").ok();
-        parse_niri_visible_windows(&ws_line, &win_line, out_line.as_deref(), monitor_origin)
+        parse_niri_visible_windows(
+            ws_line.as_str(),
+            win_line.as_str(),
+            out_line.as_deref().map(String::as_str),
+            monitor_origin,
+        )
     }
 
     pub(super) fn parse_niri_visible_windows(
@@ -366,6 +430,40 @@ mod niri_ipc {
             // Window 3 has explicit geometry scaled by 1.5x.
             assert_eq!(wins[1].app_name, "alacritty");
             assert_eq!(wins[1].rect, Rect::new(158, 90, 1200, 900));
+        }
+
+        #[test]
+        fn read_bounded_line_rejects_oversized_and_unterminated_replies() {
+            // Valid newline-terminated JSON line succeeds and is wrapped in Zeroizing<String>.
+            let ok = read_bounded_line(b"{\"Ok\":\"ok\"}\n".as_slice()).unwrap();
+            assert_eq!(ok.as_str(), "{\"Ok\":\"ok\"}\n");
+
+            // Missing trailing newline must be rejected.
+            let no_nl = read_bounded_line(b"{\"Ok\":\"truncated\"}".as_slice());
+            assert!(no_nl.is_err());
+
+            // Oversized reply (> MAX_IPC_LINE_BYTES) must be rejected without reading unbounded data.
+            let oversized = vec![b'a'; (MAX_IPC_LINE_BYTES as usize) + 16];
+            let err = read_bounded_line(oversized.as_slice()).unwrap_err();
+            assert!(
+                err.contains("exceeded maximum allowed size"),
+                "unexpected error message: {err}"
+            );
+
+            // Exactly MAX_IPC_LINE_BYTES ending with '\n' is allowed.
+            let mut max_ok = vec![b'a'; (MAX_IPC_LINE_BYTES as usize) - 1];
+            max_ok.push(b'\n');
+            let line = read_bounded_line(max_ok.as_slice()).unwrap();
+            assert_eq!(line.len(), MAX_IPC_LINE_BYTES as usize);
+        }
+
+        #[test]
+        fn validate_socket_path_rejects_regular_files() {
+            let err = validate_socket_path(Path::new("/etc/passwd")).unwrap_err();
+            assert!(
+                err.contains("not a Unix domain socket"),
+                "unexpected error: {err}"
+            );
         }
     }
 }

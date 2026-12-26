@@ -16,7 +16,7 @@ use crate::sensitive_app::SensitiveAppMatcher;
 use crate::tile_diff::{rect_touches_dirty_mask, TileDiffEngine};
 use crate::types::{
     DetectionCategory, DetectionSource, Frame, MaskStyle, OutputFrame, Rect, RedactionBox,
-    RedactionMetadata, VisibleWindow,
+    RedactionMetadata, SessionAuditCounters, VisibleWindow,
 };
 
 /// Behavior when the instant panic hotkey is engaged.
@@ -30,10 +30,24 @@ pub enum PanicMode {
 }
 
 /// Lock-free atomic panic control shared across hotkey listener, GUI, and pipeline (`< 1 ms`).
-#[derive(Debug, Clone)]
+///
+/// Encodes `(active, mode)` into a single `AtomicU8` so `engage_with_mode` and `toggle_mode`
+/// transition atomically with zero race window between mode and active state.
+#[derive(Clone)]
 pub struct PanicController {
-    active: Arc<AtomicBool>,
-    mode: Arc<AtomicU8>,
+    state: Arc<AtomicU8>,
+}
+
+const PANIC_ACTIVE_BIT: u8 = 0x80;
+const PANIC_MODE_MASK: u8 = 0x01;
+
+impl std::fmt::Debug for PanicController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PanicController")
+            .field("active", &self.is_active())
+            .field("mode", &self.mode())
+            .finish()
+    }
 }
 
 impl Default for PanicController {
@@ -46,37 +60,81 @@ impl PanicController {
     /// Creates a new panic controller (initially disengaged).
     pub fn new(mode: PanicMode) -> Self {
         Self {
-            active: Arc::new(AtomicBool::new(false)),
-            mode: Arc::new(AtomicU8::new(mode as u8)),
+            state: Arc::new(AtomicU8::new((mode as u8) & PANIC_MODE_MASK)),
         }
     }
 
     /// Toggles panic state and returns the new active state.
     pub fn toggle(&self) -> bool {
-        let prev = self.active.fetch_xor(true, Ordering::SeqCst);
-        !prev
+        let prev = self.state.fetch_xor(PANIC_ACTIVE_BIT, Ordering::SeqCst);
+        (prev & PANIC_ACTIVE_BIT) == 0
     }
 
     /// Explicitly engages or disengages panic blackout/freeze.
     pub fn set_active(&self, active: bool) {
-        self.active.store(active, Ordering::SeqCst);
+        if active {
+            self.state.fetch_or(PANIC_ACTIVE_BIT, Ordering::SeqCst);
+        } else {
+            self.state.fetch_and(!PANIC_ACTIVE_BIT, Ordering::SeqCst);
+        }
     }
 
     /// Returns `true` if panic protection is currently engaged.
     #[inline]
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
+        (self.state.load(Ordering::SeqCst) & PANIC_ACTIVE_BIT) != 0
     }
 
     /// Updates panic mode (`Blackout` or `FreezeSafeFrame`).
     pub fn set_mode(&self, mode: PanicMode) {
-        self.mode.store(mode as u8, Ordering::SeqCst);
+        let mode_bits = (mode as u8) & PANIC_MODE_MASK;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let next = (cur & PANIC_ACTIVE_BIT) | mode_bits;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Sets the panic mode and engages panic protection atomically (`< 1 ms`).
+    pub fn engage_with_mode(&self, mode: PanicMode) {
+        let next = PANIC_ACTIVE_BIT | ((mode as u8) & PANIC_MODE_MASK);
+        self.state.store(next, Ordering::SeqCst);
+    }
+
+    /// Atomically toggles panic protection for a specific `mode`:
+    /// - If already active in that same `mode`, disengages and returns `false`.
+    /// - If inactive or active in a different mode, switches to `mode`, engages, and returns `true`.
+    pub fn toggle_mode(&self, mode: PanicMode) -> bool {
+        let target_mode = (mode as u8) & PANIC_MODE_MASK;
+        let mut cur = self.state.load(Ordering::SeqCst);
+        loop {
+            let was_active = (cur & PANIC_ACTIVE_BIT) != 0;
+            let cur_mode = cur & PANIC_MODE_MASK;
+            let (next, engaged) = if was_active && cur_mode == target_mode {
+                (target_mode, false)
+            } else {
+                (PANIC_ACTIVE_BIT | target_mode, true)
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return engaged,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Reads the current panic mode.
     #[inline]
     pub fn mode(&self) -> PanicMode {
-        match self.mode.load(Ordering::SeqCst) {
+        match self.state.load(Ordering::SeqCst) & PANIC_MODE_MASK {
             1 => PanicMode::FreezeSafeFrame,
             _ => PanicMode::Blackout,
         }
@@ -93,6 +151,18 @@ pub trait FrameDetector: Send + Sync {
         dirty_regions: &[Rect],
         windows: &[VisibleWindow],
     ) -> Result<Vec<RedactionBox>, CoreError>;
+
+    /// Inspects the frame while skipping regions already covered by instant blackout rects
+    /// (sensitive apps, pinned zones, notification masks).
+    fn detect_with_exclusions(
+        &self,
+        frame: &Frame,
+        dirty_regions: &[Rect],
+        windows: &[VisibleWindow],
+        _excluded_rects: &[Rect],
+    ) -> Result<Vec<RedactionBox>, CoreError> {
+        self.detect(frame, dirty_regions, windows)
+    }
 
     /// Human-readable detector name for diagnostics.
     fn name(&self) -> &str;
@@ -138,6 +208,17 @@ pub struct PipelineConfig {
     /// (default: 0 ms in tests, 250 ms in live sessions). Frame 0, abrupt >75% scene cuts,
     /// and the first change after an idle screen always scan immediately with 0 ms delay.
     pub ocr_min_interval: Duration,
+    /// Optional runtime-mutable mask style handle shared across GUI/CLI and pipeline.
+    pub live_mask_style: Option<Arc<RwLock<MaskStyle>>>,
+    /// Optional runtime-mutable OS notification mask region handle shared across GUI/CLI and pipeline.
+    pub live_notification_mask: Option<Arc<RwLock<Option<Rect>>>>,
+    /// Optional atomic flag that triggers an immediate full-frame OCR rescan (e.g., on rule/profile change).
+    pub force_rescan: Option<Arc<AtomicBool>>,
+    /// When `true`, missing/unavailable window lists (`None`) trigger a full-frame `SensitiveApp`
+    /// fail-closed blackout whenever sensitive app patterns are configured (default: `false`).
+    pub strict_window_fail_closed: bool,
+    /// Optional runtime-mutable handle for `strict_window_fail_closed` shared across GUI/CLI and pipeline.
+    pub live_strict_window_fail_closed: Option<Arc<AtomicBool>>,
 }
 
 impl Default for PipelineConfig {
@@ -161,6 +242,11 @@ impl Default for PipelineConfig {
             fail_closed_prefer_last_safe: false,
             worker_threads: 0,
             ocr_min_interval: Duration::ZERO,
+            live_mask_style: None,
+            live_notification_mask: None,
+            force_rescan: None,
+            strict_window_fail_closed: false,
+            live_strict_window_fail_closed: None,
         }
     }
 }
@@ -211,6 +297,11 @@ impl RedactionEngine {
 
     /// Updates mask style at runtime (e.g., from GUI controls).
     pub fn set_mask_style(&mut self, style: MaskStyle) {
+        if let Some(ref live) = self.config.live_mask_style {
+            if let Ok(mut guard) = live.write() {
+                *guard = style.clone();
+            }
+        }
         self.config.mask_style = style;
     }
 
@@ -238,6 +329,7 @@ impl RedactionEngine {
                     dirty_tiles: 0,
                     total_tiles: 0,
                     retained_clean_boxes: 0,
+                    render_epoch: 0,
                 },
                 boxes: Vec::new(),
             };
@@ -251,7 +343,13 @@ impl RedactionEngine {
         let mut direct_boxes = self.app_matcher.match_windows(windows, fw, fh);
 
         // 3. Optional static OS notification corner mask + user-pinned static zones.
-        if let Some(notif_rect) = self.config.notification_mask_rect {
+        let active_notif_rect = self
+            .config
+            .live_notification_mask
+            .as_ref()
+            .and_then(|lock| lock.read().ok().map(|g| *g))
+            .unwrap_or(self.config.notification_mask_rect);
+        if let Some(notif_rect) = active_notif_rect {
             if let Some(clamped) = notif_rect.clamp_to(fw, fh) {
                 direct_boxes.push(RedactionBox::new(
                     clamped,
@@ -274,7 +372,17 @@ impl RedactionEngine {
             }
         }
 
+        let excluded_rects: Vec<Rect> = direct_boxes.iter().map(|b| b.rect).collect();
+
         // 4. Dirty-tile diff to skip unchanged regions and retain their cached OCR/Vision boxes.
+        if self
+            .config
+            .force_rescan
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel))
+        {
+            self.tile_diff.reset();
+        }
         let diff = self.tile_diff.diff(&frame);
         let retained_boxes = self.tile_diff.retained_boxes_for_clean_tiles(&diff);
         let retained_count = retained_boxes.len();
@@ -284,7 +392,7 @@ impl RedactionEngine {
         let detect_outcome = if diff.merged_dirty_regions.is_empty() {
             Ok(Vec::new())
         } else {
-            self.run_detector_guarded(&frame, &diff.merged_dirty_regions, windows)
+            self.run_detector_guarded(&frame, &diff.merged_dirty_regions, windows, &excluded_rects)
         };
 
         let elapsed = start.elapsed();
@@ -342,8 +450,10 @@ impl RedactionEngine {
         }
 
         // Update tile cache with ONLY pre-padded OCR/Vision boxes so window/static masks never
-        // duplicate across frames or persist after being removed.
+        // duplicate across frames or persist after being removed. Invalidate excluded tiles so
+        // regions skipped by OCR are NEVER marked clean when an exclusion disappears.
         self.tile_diff.update_cached_boxes(&ocr_vision_boxes);
+        self.tile_diff.invalidate_rects(&excluded_rects);
 
         // 6. Sticky-TTL smoothing + safety padding for OCR/Vision boxes only, then merge directly
         //    with instant window/static blackouts.
@@ -360,7 +470,13 @@ impl RedactionEngine {
         let final_boxes = merge_and_pad_boxes(&direct_boxes, 0, 0, fw, fh);
 
         // 7. Render irreversible redactions in place.
-        RedactionRenderer::render_redactions(&mut frame, &final_boxes, &self.config.mask_style);
+        let active_style = self
+            .config
+            .live_mask_style
+            .as_ref()
+            .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+            .unwrap_or_else(|| self.config.mask_style.clone());
+        RedactionRenderer::render_redactions(&mut frame, &final_boxes, &active_style);
 
         // Retain a verified safe copy for fail-closed fallback / panic freeze.
         self.last_safe_frame = Some(frame.clone_frame());
@@ -376,6 +492,7 @@ impl RedactionEngine {
                 dirty_tiles: diff.dirty_count,
                 total_tiles: diff.total_tiles,
                 retained_clean_boxes: retained_count,
+                render_epoch: 0,
             },
             boxes: final_boxes,
         }
@@ -386,12 +503,13 @@ impl RedactionEngine {
         frame: &Frame,
         dirty_regions: &[Rect],
         windows: &[VisibleWindow],
+        excluded_rects: &[Rect],
     ) -> Result<Vec<RedactionBox>, CoreError> {
         let detector = Arc::clone(&self.detector);
         let frame_id = frame.frame_id();
 
         let result = catch_unwind(AssertUnwindSafe(|| {
-            detector.detect(frame, dirty_regions, windows)
+            detector.detect_with_exclusions(frame, dirty_regions, windows, excluded_rects)
         }));
 
         match result {
@@ -452,6 +570,7 @@ impl RedactionEngine {
                 dirty_tiles,
                 total_tiles,
                 retained_clean_boxes: 0,
+                render_epoch: 0,
             },
             boxes: Vec::new(),
         }
@@ -505,7 +624,12 @@ struct RingSlot {
     /// changes so frames can never borrow OCR boxes across scene cuts or unscanned dirty barriers.
     scene_epoch: u64,
     frame: Frame,
-    windows: Vec<VisibleWindow>,
+    windows: Option<Vec<VisibleWindow>>,
+    /// Direct exclusion boxes (sensitive app + notification + pinned) snapshotted at submit time
+    /// so `poll_output` and the OCR worker use the exact same exclusions (zero intra-frame race).
+    direct_boxes: Vec<RedactionBox>,
+    /// Rectangles excluded from OCR for this frame (matching `direct_boxes`).
+    excluded_rects: Vec<Rect>,
     submitted_at: Instant,
     release_at: Instant,
     /// Minimum `last_scanned_seq` required before this frame may be released.
@@ -531,7 +655,9 @@ struct OcrPendingJob {
     scene_epoch: u64,
     scroll_y: i32,
     frame: Frame,
-    windows: Vec<VisibleWindow>,
+    windows: Option<Vec<VisibleWindow>>,
+    excluded_rects: Vec<Rect>,
+    force_full: bool,
 }
 
 struct LatestOcrSlot {
@@ -543,14 +669,14 @@ struct ScannedKeyframe {
     seq: u64,
     scene_epoch: u64,
     scroll_y: i32,
-    boxes: Vec<RedactionBox>,
+    boxes: Arc<[RedactionBox]>,
 }
 
 struct LatestDetectionState {
     last_scanned_seq: u64,
     latest_scene_epoch: u64,
     has_scanned_any: bool,
-    boxes: Vec<RedactionBox>,
+    boxes: Arc<[RedactionBox]>,
     boxes_scroll_y: i32,
     /// Bounded history of directly scanned keyframes so already-scanned ring slots keep their
     /// exact boxes while overwritten/skipped dirty slots or cross-epoch frames are detected and
@@ -586,6 +712,9 @@ pub struct ZeroFlashPipeline {
     /// Latched whenever a dirty frame could not be pushed to `ocr_mailbox` (due to `ocr_busy`
     /// or pacing); cleared only once a subsequent scan is actually pushed.
     pending_dirty_rescan: bool,
+    /// Latched when `force_rescan` is triggered or panic resumes, guaranteeing the next OCR job
+    /// resets `ocr_diff` and scans the entire frame.
+    pending_force_rescan: bool,
     last_ocr_push: Instant,
     was_idle_last_frame: bool,
     frame_pool: Option<FramePool>,
@@ -615,10 +744,22 @@ pub struct ZeroFlashPipeline {
     emitted_scroll_dirty_rows: usize,
     emitted_scroll_dirty_base_seq: u64,
     config: PipelineConfig,
+    mask_style: Arc<RwLock<MaskStyle>>,
+    notification_mask: Arc<RwLock<Option<Rect>>>,
+    force_rescan: Arc<AtomicBool>,
+    strict_window_fail_closed: Arc<AtomicBool>,
+    audit_counters: Arc<SessionAuditCounters>,
     app_matcher: SensitiveAppMatcher,
     sticky_tracker: StickyBoxTracker,
     panic_controller: PanicController,
+    prev_excluded_rects: Vec<Rect>,
     last_emitted_safe: Option<Frame>,
+    last_safe_boxes: Vec<RedactionBox>,
+    last_safe_style: Option<MaskStyle>,
+    last_safe_contiguous: bool,
+    render_epoch: u64,
+    last_emitted_special: Option<(bool, bool, Option<PanicMode>, u32, u32)>,
+    cached_shield: Option<(u32, u32, bool, Frame)>,
     last_frame_dims: Option<(u32, u32, u64)>,
     /// Tracks latest seq submitted for diagnostics.
     submitted_seq: Arc<AtomicU64>,
@@ -656,6 +797,27 @@ impl ZeroFlashPipeline {
         let detect_timeout = config.detect_timeout;
         let ocr_min_interval = config.ocr_min_interval;
 
+        let mask_style = config
+            .live_mask_style
+            .clone()
+            .unwrap_or_else(|| Arc::new(RwLock::new(config.mask_style.clone())));
+        let notification_mask = config
+            .live_notification_mask
+            .clone()
+            .unwrap_or_else(|| Arc::new(RwLock::new(config.notification_mask_rect)));
+        let force_rescan = config
+            .force_rescan
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let strict_window_fail_closed = config
+            .live_strict_window_fail_closed
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(config.strict_window_fail_closed)));
+        let audit_counters = Arc::new(SessionAuditCounters::new());
+
+        let app_matcher =
+            SensitiveAppMatcher::new(config.sensitive_apps.clone(), config.allowed_apps.clone());
+
         let ocr_mailbox = Arc::new((
             Mutex::new(LatestOcrSlot {
                 pending: None,
@@ -668,7 +830,7 @@ impl ZeroFlashPipeline {
             last_scanned_seq: 0,
             latest_scene_epoch: 0,
             has_scanned_any: false,
-            boxes: Vec::new(),
+            boxes: Arc::from([] as [RedactionBox; 0]),
             boxes_scroll_y: 0,
             scanned_history: VecDeque::with_capacity(max_history),
             last_detect_ms: 0.0,
@@ -686,7 +848,9 @@ impl ZeroFlashPipeline {
         let needs_retry_worker = Arc::clone(&needs_retry_scan);
         let state_worker = Arc::clone(&detection_state);
         let pool_worker = frame_pool.clone();
-        let worker_handle = thread::Builder::new()
+        let force_rescan_worker = Arc::clone(&force_rescan);
+
+        let worker_handle = match thread::Builder::new()
             .name("doblur-keyframe-ocr".to_string())
             .spawn(move || {
                 let mut ocr_diff = TileDiffEngine::new();
@@ -714,6 +878,8 @@ impl ZeroFlashPipeline {
                         scroll_y: keyframe_scroll_y,
                         frame,
                         windows,
+                        excluded_rects,
+                        force_full,
                     }) = next_job
                     else {
                         continue;
@@ -721,6 +887,11 @@ impl ZeroFlashPipeline {
 
                     busy_worker.store(true, Ordering::Release);
                     let start = Instant::now();
+
+                    if force_full || force_rescan_worker.swap(false, Ordering::AcqRel) {
+                        ocr_diff.reset();
+                    }
+
                     let diff = ocr_diff.diff(&frame);
                     let is_full_scan = diff.total_tiles > 0 && diff.dirty_count == diff.total_tiles;
                     let budget = ocr_budget(detect_timeout, is_full_scan);
@@ -735,9 +906,15 @@ impl ZeroFlashPipeline {
                     let detect_res = if diff.merged_dirty_regions.is_empty() {
                         Ok(Vec::new())
                     } else {
+                        let win_slice = windows.as_deref().unwrap_or(&[]);
                         let fid = frame.frame_id();
                         match catch_unwind(AssertUnwindSafe(|| {
-                            detector.detect(&frame, &diff.merged_dirty_regions, &windows)
+                            detector.detect_with_exclusions(
+                                &frame,
+                                &diff.merged_dirty_regions,
+                                win_slice,
+                                &excluded_rects,
+                            )
                         })) {
                             Ok(r) => r,
                             Err(_) => Err(CoreError::DetectorPanic { frame_id: fid }),
@@ -762,11 +939,15 @@ impl ZeroFlashPipeline {
                                 .cloned()
                                 .collect();
                             ocr_diff.update_cached_boxes(&cacheable);
+                            // Invalidate tiles covered by excluded_rects so regions skipped by
+                            // OCR are NEVER poisoned as clean when an exclusion disappears.
+                            ocr_diff.invalidate_rects(&excluded_rects);
+                            let combined_arc: Arc<[RedactionBox]> = Arc::from(combined);
                             if let Ok(mut st) = state_worker.lock() {
                                 st.last_scanned_seq = seq;
                                 st.latest_scene_epoch = scene_epoch;
                                 st.has_scanned_any = true;
-                                st.boxes = combined.clone();
+                                st.boxes = Arc::clone(&combined_arc);
                                 st.boxes_scroll_y = keyframe_scroll_y;
                                 while st.scanned_history.len() >= max_history {
                                     st.scanned_history.pop_front();
@@ -775,7 +956,7 @@ impl ZeroFlashPipeline {
                                     seq,
                                     scene_epoch,
                                     scroll_y: keyframe_scroll_y,
-                                    boxes: combined,
+                                    boxes: combined_arc,
                                 });
                                 st.last_detect_ms = latency_ms;
                                 st.fail_closed = false;
@@ -848,11 +1029,21 @@ impl ZeroFlashPipeline {
                         }
                     }
                 }
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                error!(
+                    error = %err,
+                    "failed to spawn doblur-keyframe-ocr worker thread; engaging fail-closed shield"
+                );
+                if let Ok(mut st) = detection_state.lock() {
+                    st.fail_closed = true;
+                    st.has_scanned_any = true;
+                }
+                None
+            }
+        };
 
-        let app_matcher =
-            SensitiveAppMatcher::new(config.sensitive_apps.clone(), config.allowed_apps.clone());
         let sticky_tracker = StickyBoxTracker::new(config.sticky_ttl);
 
         Self {
@@ -860,6 +1051,7 @@ impl ZeroFlashPipeline {
             ocr_busy,
             needs_retry_scan,
             pending_dirty_rescan: false,
+            pending_force_rescan: false,
             last_ocr_push: Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
@@ -883,22 +1075,123 @@ impl ZeroFlashPipeline {
             emitted_scroll_dirty_rows: 0,
             emitted_scroll_dirty_base_seq: 0,
             config,
+            mask_style,
+            notification_mask,
+            force_rescan,
+            strict_window_fail_closed,
+            audit_counters,
             app_matcher,
             sticky_tracker,
             panic_controller,
+            prev_excluded_rects: Vec::new(),
             last_emitted_safe: None,
+            last_safe_boxes: Vec::new(),
+            last_safe_style: None,
+            last_safe_contiguous: false,
+            render_epoch: 1,
+            last_emitted_special: None,
+            cached_shield: None,
             last_frame_dims: None,
             submitted_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
+    fn compute_direct_boxes(
+        &self,
+        windows: Option<&[VisibleWindow]>,
+        fw: u32,
+        fh: u32,
+    ) -> Vec<RedactionBox> {
+        let strict = self.strict_window_fail_closed.load(Ordering::Acquire);
+        let mut direct_boxes = self
+            .app_matcher
+            .match_windows_checked(windows, fw, fh, strict);
+
+        let active_notif_rect = self
+            .notification_mask
+            .read()
+            .ok()
+            .map(|g| *g)
+            .unwrap_or(self.config.notification_mask_rect);
+        if let Some(notif_rect) = active_notif_rect {
+            if let Some(clamped) = notif_rect.clamp_to(fw, fh) {
+                direct_boxes.push(RedactionBox::new(
+                    clamped,
+                    DetectionCategory::NotificationRegion,
+                    1.0,
+                    DetectionSource::StaticRegion,
+                ));
+            }
+        }
+        if let Ok(pinned) = self.config.pinned_regions.read() {
+            for &rect in pinned.iter() {
+                if let Some(clamped) = rect.clamp_to(fw, fh) {
+                    direct_boxes.push(RedactionBox::new(
+                        clamped,
+                        DetectionCategory::PinnedZone,
+                        1.0,
+                        DetectionSource::StaticRegion,
+                    ));
+                }
+            }
+        }
+        direct_boxes
+    }
+
+    fn reset_for_panic(&mut self) {
+        while let Some(evicted) = self.ring_buffer.pop_front() {
+            self.last_frame_dims = Some((
+                evicted.frame.width(),
+                evicted.frame.height(),
+                evicted.frame.frame_id(),
+            ));
+            if let Some(ref pool) = self.frame_pool {
+                pool.release(evicted.frame);
+            }
+        }
+        let (lock, _) = &*self.ocr_mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(old_job) = guard.pending.take() {
+                if let Some(ref pool) = self.frame_pool {
+                    pool.release(old_job.frame);
+                }
+            }
+        }
+        self.ingress_diff.reset();
+        self.scroll_tracker.reset();
+        self.sticky_tracker.clear();
+        self.pending_dirty_rescan = false;
+        self.pending_force_rescan = true;
+        self.last_safe_contiguous = false;
+        self.prev_excluded_rects.clear();
+    }
+
+    fn bump_special_render_epoch(
+        &mut self,
+        fail_closed: bool,
+        panic_active: bool,
+        panic_mode: Option<PanicMode>,
+        w: u32,
+        h: u32,
+    ) -> u64 {
+        let special = Some((fail_closed, panic_active, panic_mode, w, h));
+        if self.last_emitted_special != special {
+            self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
+            self.last_emitted_special = special;
+        }
+        self.render_epoch
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn push_to_ocr_mailbox(
         &mut self,
         seq: u64,
         scene_epoch: u64,
         scroll_y: i32,
         frame: &Frame,
-        windows: &[VisibleWindow],
+        windows: Option<&[VisibleWindow]>,
+        excluded_rects: Vec<Rect>,
+        force_full: bool,
     ) -> bool {
         let ocr_frame = match self.frame_pool {
             Some(ref pool) => pool
@@ -908,12 +1201,16 @@ impl ZeroFlashPipeline {
         };
         let (lock, cvar) = &*self.ocr_mailbox;
         if let Ok(mut guard) = lock.lock() {
+            let merged_force =
+                force_full || guard.pending.as_ref().is_some_and(|old| old.force_full);
             if let Some(old_job) = guard.pending.replace(OcrPendingJob {
                 seq,
                 scene_epoch,
                 scroll_y,
                 frame: ocr_frame,
-                windows: windows.to_vec(),
+                windows: windows.map(|w| w.to_vec()),
+                excluded_rects,
+                force_full: merged_force,
             }) {
                 if let Some(ref pool) = self.frame_pool {
                     pool.release(old_job.frame);
@@ -921,6 +1218,7 @@ impl ZeroFlashPipeline {
             }
             self.last_ocr_push = Instant::now();
             self.pending_dirty_rescan = false;
+            self.pending_force_rescan = false;
             self.needs_retry_scan.store(false, Ordering::Release);
             cvar.notify_one();
             true
@@ -929,19 +1227,23 @@ impl ZeroFlashPipeline {
         }
     }
 
-    /// Flushes a deferred dirty rescan (or a fail-closed retry scan for a *newer* buffered frame)
-    /// once the OCR worker is free (handles static/damage-driven streams with no new submissions
-    /// without spin-retrying an already-failed frame during its buffer_delay window).
+    /// Flushes a deferred dirty rescan (or a fail-closed retry / forced rescan) once the OCR
+    /// worker is free (handles static/damage-driven streams with no new submissions without
+    /// spin-retrying an already-failed frame during its buffer_delay window).
     fn maybe_flush_pending_ocr(&mut self) {
-        if self.ocr_busy.load(Ordering::Acquire) {
+        if self.force_rescan.swap(false, Ordering::AcqRel) {
+            self.pending_force_rescan = true;
+        }
+        let force_full = self.pending_force_rescan;
+        if !force_full && self.ocr_busy.load(Ordering::Acquire) {
             return;
         }
         let needs_retry = self.needs_retry_scan.load(Ordering::Acquire);
-        if !self.pending_dirty_rescan && !needs_retry {
+        if !self.pending_dirty_rescan && !needs_retry && !force_full {
             return;
         }
         let pace = self.config.ocr_min_interval;
-        if !needs_retry && self.last_ocr_push.elapsed() < pace {
+        if !needs_retry && !force_full && self.last_ocr_push.elapsed() < pace {
             return;
         }
         let last_scanned_seq = self
@@ -949,47 +1251,86 @@ impl ZeroFlashPipeline {
             .lock()
             .map(|st| st.last_scanned_seq)
             .unwrap_or(0);
-        // Only push a frame newer than `last_scanned_seq` so we never spin-retry the exact
-        // same failed frame inside its buffer_delay window.
-        let latest = self
+        // Only push a frame newer than `last_scanned_seq` (unless forced rescan) so we never
+        // spin-retry the exact same failed frame inside its buffer_delay window.
+        let Some(back) = self
             .ring_buffer
             .back()
-            .filter(|slot| slot.seq > last_scanned_seq)
-            .map(|slot| {
-                let cloned = match self.frame_pool {
-                    Some(ref pool) => pool
-                        .clone_frame_pooled(&slot.frame)
-                        .unwrap_or_else(|_| slot.frame.clone_frame()),
-                    None => slot.frame.clone_frame(),
-                };
-                OcrPendingJob {
-                    seq: slot.seq,
-                    scene_epoch: slot.scene_epoch,
-                    scroll_y: slot.scroll_y,
-                    frame: cloned,
-                    windows: slot.windows.clone(),
+            .filter(|slot| force_full || slot.seq > last_scanned_seq)
+        else {
+            return;
+        };
+        let cloned = match self.frame_pool {
+            Some(ref pool) => pool
+                .clone_frame_pooled(&back.frame)
+                .unwrap_or_else(|_| back.frame.clone_frame()),
+            None => back.frame.clone_frame(),
+        };
+        let back_scroll_y = back.scroll_y;
+        let back_windows = back.windows.clone();
+        let back_excluded = back.excluded_rects.clone();
+        let back_seq = back.seq;
+        let back_epoch = back.scene_epoch;
+
+        let (job_seq, job_epoch) = if force_full {
+            let rescan_seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.scene_epoch = self.scene_epoch.saturating_add(1);
+            (rescan_seq, self.scene_epoch)
+        } else {
+            (back_seq, back_epoch)
+        };
+
+        let mut job = OcrPendingJob {
+            seq: job_seq,
+            scene_epoch: job_epoch,
+            scroll_y: back_scroll_y,
+            frame: cloned,
+            windows: back_windows,
+            excluded_rects: back_excluded.clone(),
+            force_full,
+        };
+
+        let (lock, cvar) = &*self.ocr_mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(old_job) = guard.pending.take() {
+                job.force_full |= old_job.force_full;
+                if let Some(ref pool) = self.frame_pool {
+                    pool.release(old_job.frame);
                 }
-            });
-        if let Some(job) = latest {
-            let seq = job.seq;
-            let (lock, cvar) = &*self.ocr_mailbox;
-            if let Ok(mut guard) = lock.lock() {
-                if let Some(old_job) = guard.pending.replace(job) {
-                    if let Some(ref pool) = self.frame_pool {
-                        pool.release(old_job.frame);
-                    }
-                }
-                self.last_ocr_push = Instant::now();
-                self.pending_dirty_rescan = false;
-                self.needs_retry_scan.store(false, Ordering::Release);
-                if needs_retry {
-                    self.latest_sync_seq = self.latest_sync_seq.max(seq);
-                    if let Some(back) = self.ring_buffer.back_mut() {
-                        back.required_seq = back.required_seq.max(seq);
-                    }
-                }
-                cvar.notify_one();
             }
+            guard.pending = Some(job);
+            self.last_ocr_push = Instant::now();
+            self.pending_dirty_rescan = false;
+            self.pending_force_rescan = false;
+            self.needs_retry_scan.store(false, Ordering::Release);
+            if force_full {
+                self.latest_sync_seq = self.latest_sync_seq.max(job_seq);
+                let len = self.ring_buffer.len();
+                let mut identical_to_back = true;
+                for idx in (0..len).rev() {
+                    if let Some(slot) = self.ring_buffer.get_mut(idx) {
+                        slot.scene_epoch = job_epoch;
+                        slot.required_seq = slot.required_seq.max(job_seq);
+                        if identical_to_back && slot.excluded_rects == back_excluded {
+                            slot.seq = job_seq;
+                            if slot.dirty_tiles > 0 {
+                                identical_to_back = false;
+                            }
+                        } else {
+                            identical_to_back = false;
+                        }
+                    }
+                }
+            } else if needs_retry {
+                self.latest_sync_seq = self.latest_sync_seq.max(job_seq);
+                if let Some(back_mut) = self.ring_buffer.back_mut() {
+                    back_mut.required_seq = back_mut.required_seq.max(job_seq);
+                }
+            }
+            cvar.notify_one();
+        } else if let Some(ref pool) = self.frame_pool {
+            pool.release(job.frame);
         }
     }
 
@@ -1000,16 +1341,72 @@ impl ZeroFlashPipeline {
         frame: Frame,
         windows: Vec<VisibleWindow>,
     ) -> Result<(), CoreError> {
+        self.submit_frame_inner(frame, Some(windows))
+    }
+
+    /// Submits a captured frame with an optional window list (`None` indicates window enumeration
+    /// failed or is stale, enabling fail-closed window protection).
+    pub fn submit_frame_checked(
+        &mut self,
+        frame: Frame,
+        windows: Option<&[VisibleWindow]>,
+    ) -> Result<(), CoreError> {
+        self.submit_frame_inner(frame, windows.map(|w| w.to_vec()))
+    }
+
+    fn submit_frame_inner(
+        &mut self,
+        frame: Frame,
+        windows: Option<Vec<VisibleWindow>>,
+    ) -> Result<(), CoreError> {
+        // Panic suppression: immediately drop/recycle incoming frame, drain the ring buffer &
+        // pending OCR job, and reset ingress_diff so resuming after Panic forces a fresh
+        // Zero-Flash full scan.
+        if self.panic_controller.is_active() {
+            let dims = (frame.width(), frame.height(), frame.frame_id());
+            if let Some(ref pool) = self.frame_pool {
+                pool.release(frame);
+            }
+            self.reset_for_panic();
+            self.last_frame_dims = Some(dims);
+            return Ok(());
+        }
+
         let now = Instant::now();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         self.submitted_seq.store(seq, Ordering::Relaxed);
 
-        let diff = self.ingress_diff.diff(&frame);
-        let dirty_tiles = diff.dirty_count;
-        let total_tiles = diff.total_tiles;
+        if self.force_rescan.swap(false, Ordering::AcqRel) {
+            self.pending_force_rescan = true;
+        }
+        let force_rescan_active = self.pending_force_rescan;
+
+        // Snapshot direct blackout boxes and excluded_rects ONCE for this frame so the OCR
+        // worker and `poll_output` share the exact same snapshot (zero intra-frame race).
+        let fw = frame.width();
+        let fh = frame.height();
+        let direct_boxes = self.compute_direct_boxes(windows.as_deref(), fw, fh);
+        let excluded_rects: Vec<Rect> = direct_boxes.iter().map(|b| b.rect).collect();
+
+        // Whenever any previously excluded region is no longer fully covered by current
+        // `excluded_rects`, invalidate those tiles BEFORE diffing so newly uncovered static
+        // pixels ALWAYS trigger `had_dirty_change = true` + a synchronous Zero-Flash scan.
+        let uncovered: Vec<Rect> = self
+            .prev_excluded_rects
+            .iter()
+            .copied()
+            .filter(|prev| !rect_fully_covered_by(prev, &excluded_rects))
+            .collect();
+        if !uncovered.is_empty() {
+            self.ingress_diff.invalidate_rects(&uncovered);
+        }
+        self.prev_excluded_rects = excluded_rects.clone();
+
+        let (dirty_tiles, total_tiles, dirty_mask) = self.ingress_diff.diff_mask_only(&frame);
+        let (diff_cols, diff_rows) = self.ingress_diff.grid_dims();
         let is_first = seq == 1;
-        let is_full_scan = total_tiles > 0 && dirty_tiles == total_tiles;
+        let is_full_scan = force_rescan_active || (total_tiles > 0 && dirty_tiles == total_tiles);
         // Major abrupt scene switch (>75% of tiles changed at once, e.g. Alt+Tab to a new window)
         // must wait for OCR verification before release (Zero-Flash guarantee).
         let is_abrupt_scene_cut = total_tiles > 0 && (dirty_tiles * 4 >= total_tiles * 3);
@@ -1036,18 +1433,19 @@ impl ZeroFlashPipeline {
             self.config.scroll_tracking && scroll_dy != 0 && !is_first && !is_abrupt_scene_cut;
         let had_dirty_change = dirty_tiles > 0 && !is_pure_scroll;
 
-        // Advance scene epoch on frame 1, abrupt scene cuts, and non-scroll dirty barriers so
-        // pre-cut scroll/static frames can never borrow OCR boxes from a different scene epoch.
-        if is_first || is_abrupt_scene_cut || had_dirty_change {
+        // Advance scene epoch on frame 1, abrupt scene cuts, non-scroll dirty barriers, and forced
+        // rescans so frames can never borrow OCR boxes across scene cuts or stale rule sets.
+        if is_first || is_abrupt_scene_cut || had_dirty_change || force_rescan_active {
             self.scene_epoch = self.scene_epoch.saturating_add(1);
         }
         let slot_scene_epoch = self.scene_epoch;
 
         // Push latest dirty frame into the 1-slot OCR mailbox (overwrites unstarted older keyframe
         // so OCR NEVER builds up a multi-second FIFO backlog!).
-        // Frame 1, abrupt >75% scene cuts, and the first dirty frame after an idle screen push
-        // immediately; during continuous motion we pace pushes to `ocr_min_interval` while latching
-        // `pending_dirty_rescan` so skipped dirty frames are ALWAYS scanned once OCR is free.
+        // Frame 1, abrupt >75% scene cuts, forced rescans, and the first dirty frame after an idle
+        // screen push immediately; during continuous motion we pace pushes to `ocr_min_interval`
+        // while latching `pending_dirty_rescan` so skipped dirty frames are ALWAYS scanned once
+        // OCR is free.
         let pace = self.config.ocr_min_interval;
         let first_change_after_idle = dirty_tiles > 0 && self.was_idle_last_frame;
         self.was_idle_last_frame = dirty_tiles == 0;
@@ -1058,13 +1456,22 @@ impl ZeroFlashPipeline {
 
         let should_push_ocr = is_first
             || is_abrupt_scene_cut
+            || force_rescan_active
+            || !uncovered.is_empty()
             || first_change_after_idle
             || (!ocr_busy && needs_retry)
             || ((dirty_tiles > 0 || self.pending_dirty_rescan) && !ocr_busy && pace_ready);
 
         if should_push_ocr {
-            if !self.push_to_ocr_mailbox(seq, slot_scene_epoch, current_scroll_y, &frame, &windows)
-                && dirty_tiles > 0
+            if !self.push_to_ocr_mailbox(
+                seq,
+                slot_scene_epoch,
+                current_scroll_y,
+                &frame,
+                windows.as_deref(),
+                excluded_rects.clone(),
+                force_rescan_active,
+            ) && dirty_tiles > 0
             {
                 self.pending_dirty_rescan = true;
             }
@@ -1073,9 +1480,13 @@ impl ZeroFlashPipeline {
         }
 
         // Latch pipeline-level sync-scan barrier for frame 1, scene cuts, non-scroll dirty
-        // changes (e.g., pasting a secret or clicking "Reveal API Key"), and fail-closed retries
-        // so ring-buffer eviction can NEVER bypass the Zero-Flash gate.
-        let requires_sync_scan = is_first || is_abrupt_scene_cut || had_dirty_change || needs_retry;
+        // changes (e.g., pasting a secret or clicking "Reveal API Key"), forced rescans, and
+        // fail-closed retries so ring-buffer eviction can NEVER bypass the Zero-Flash gate.
+        let requires_sync_scan = is_first
+            || is_abrupt_scene_cut
+            || had_dirty_change
+            || needs_retry
+            || force_rescan_active;
         if requires_sync_scan {
             self.latest_sync_seq = self.latest_sync_seq.max(seq);
         }
@@ -1086,6 +1497,8 @@ impl ZeroFlashPipeline {
             scene_epoch: slot_scene_epoch,
             frame,
             windows,
+            direct_boxes,
+            excluded_rects,
             submitted_at: now,
             release_at: now + self.buffer_delay,
             required_seq: slot_required_seq,
@@ -1093,9 +1506,9 @@ impl ZeroFlashPipeline {
             is_full_scan,
             dirty_tiles,
             total_tiles,
-            dirty_mask: diff.dirty_mask,
-            diff_cols: diff.cols,
-            diff_rows: diff.rows,
+            dirty_mask,
+            diff_cols,
+            diff_rows,
             scroll_dy,
             scroll_y: current_scroll_y,
         };
@@ -1106,6 +1519,7 @@ impl ZeroFlashPipeline {
             if let Some(evicted) = self.ring_buffer.pop_front() {
                 self.min_scanned_seq_required =
                     self.min_scanned_seq_required.max(evicted.required_seq);
+                self.last_safe_contiguous = false;
                 if let Some(ref pool) = self.frame_pool {
                     pool.release(evicted.frame);
                 }
@@ -1118,31 +1532,24 @@ impl ZeroFlashPipeline {
     /// Pops the next verified safe frame whose zero-flash buffer delay has elapsed and applies
     /// instant `< 1 ms` app blackout + verified OCR redaction boxes + sticky smoothing.
     pub fn poll_output(&mut self) -> Option<OutputFrame> {
-        // Instant panic override (< 1 ms).
+        // Instant panic override (< 1 ms): drain any buffered frames and reset trackers so
+        // resuming after Panic guarantees a fresh Zero-Flash full scan.
         if self.panic_controller.is_active() {
-            if let Some(front) = self.ring_buffer.pop_front() {
-                let w = front.frame.width();
-                let h = front.frame.height();
-                let id = front.frame.frame_id();
-                if let Some(ref pool) = self.frame_pool {
-                    pool.release(front.frame);
-                }
-                return Some(self.immediate_panic_output(w, h, id));
-            }
-            if let Some(ref safe) = self.last_emitted_safe {
-                return Some(self.immediate_panic_output(
-                    safe.width(),
-                    safe.height(),
-                    safe.frame_id(),
-                ));
-            }
-            if let Some((w, h, id)) = self.last_frame_dims {
-                return Some(self.immediate_panic_output(w, h, id));
+            self.reset_for_panic();
+            let dims = self.last_frame_dims.or_else(|| {
+                self.last_emitted_safe
+                    .as_ref()
+                    .map(|safe| (safe.width(), safe.height(), safe.frame_id()))
+            });
+            if let Some((w, h, id)) = dims {
+                let out = self.immediate_panic_output(w, h, id);
+                self.audit_counters.record_frame(&out.boxes, false);
+                return Some(out);
             }
             return None;
         }
 
-        // Flush any deferred dirty rescan or fail-closed retry scan once OCR is idle.
+        // Flush any deferred dirty rescan, forced rescan, or fail-closed retry scan once OCR is idle.
         self.maybe_flush_pending_ocr();
 
         let now = Instant::now();
@@ -1180,7 +1587,7 @@ impl ZeroFlashPipeline {
                 .iter()
                 .rev()
                 .find(|k| k.seq == front_seq && k.scene_epoch == front_scene_epoch)
-                .map(|k| (k.seq, k.scroll_y, k.boxes.clone()));
+                .map(|k| (k.seq, k.scroll_y, Arc::clone(&k.boxes)));
             let epoch_le = st
                 .scanned_history
                 .iter()
@@ -1190,14 +1597,14 @@ impl ZeroFlashPipeline {
                         && k.seq >= required_seq
                         && k.scene_epoch == front_scene_epoch
                 })
-                .map(|k| (k.seq, k.scroll_y, k.boxes.clone()));
+                .map(|k| (k.seq, k.scroll_y, Arc::clone(&k.boxes)));
             (
                 st.has_scanned_any,
                 st.last_scanned_seq,
                 st.latest_scene_epoch,
                 exact,
                 epoch_le,
-                st.boxes.clone(),
+                Arc::clone(&st.boxes),
                 st.boxes_scroll_y,
                 st.last_detect_ms,
                 st.fail_closed,
@@ -1217,11 +1624,13 @@ impl ZeroFlashPipeline {
             > front_budget
                 .saturating_add(self.buffer_delay)
                 .saturating_add(self.config.ocr_min_interval);
+        let worker_unavailable = self.worker_handle.is_none();
 
         // Zero-Flash Gate: NEVER release frames before OCR finishes scanning at least
-        // `required_seq` (survives ring-buffer eviction), unless OCR already exceeded its budget.
-        if !has_scanned || last_scanned_seq < required_seq {
-            if in_flight_exceeded || front_wait_exceeded {
+        // `required_seq` (survives ring-buffer eviction), unless OCR already exceeded its budget
+        // or the OCR worker failed to spawn.
+        if !has_scanned || last_scanned_seq < required_seq || worker_unavailable {
+            if worker_unavailable || in_flight_exceeded || front_wait_exceeded {
                 let slot = self.ring_buffer.pop_front()?;
                 let frame_id = slot.frame.frame_id();
                 let fw = slot.frame.width();
@@ -1231,10 +1640,14 @@ impl ZeroFlashPipeline {
                 if let Some(ref pool) = self.frame_pool {
                     pool.release(slot.frame);
                 }
+                self.last_safe_contiguous = false;
+                self.last_frame_dims = Some((fw, fh, frame_id));
                 let elapsed_ms = in_flight_started_at
                     .map(|s| now.saturating_duration_since(s).as_secs_f32() * 1000.0)
                     .unwrap_or(detect_ms);
                 let shield = self.build_fail_closed_frame(fw, fh, frame_id);
+                let render_epoch = self.bump_special_render_epoch(true, false, None, fw, fh);
+                self.audit_counters.record_frame(&[], true);
                 return Some(OutputFrame {
                     frame: shield,
                     metadata: RedactionMetadata {
@@ -1246,6 +1659,7 @@ impl ZeroFlashPipeline {
                         dirty_tiles,
                         total_tiles,
                         retained_clean_boxes: 0,
+                        render_epoch,
                     },
                     boxes: Vec::new(),
                 });
@@ -1303,7 +1717,11 @@ impl ZeroFlashPipeline {
             if let Some(ref pool) = self.frame_pool {
                 pool.release(slot.frame);
             }
+            self.last_safe_contiguous = false;
+            self.last_frame_dims = Some((fw, fh, frame_id));
             let shield = self.build_fail_closed_frame(fw, fh, frame_id);
+            let render_epoch = self.bump_special_render_epoch(true, false, None, fw, fh);
+            self.audit_counters.record_frame(&[], true);
             return Some(OutputFrame {
                 frame: shield,
                 metadata: RedactionMetadata {
@@ -1315,6 +1733,7 @@ impl ZeroFlashPipeline {
                     dirty_tiles,
                     total_tiles,
                     retained_clean_boxes: 0,
+                    render_epoch,
                 },
                 boxes: Vec::new(),
             });
@@ -1345,31 +1764,17 @@ impl ZeroFlashPipeline {
             }
         }
 
-        // 1. Instant < 1 ms sensitive-app / unapproved-app window blackout (kept direct, never
-        //    fed through StickyBoxTracker so small OCR boxes can never overwrite them).
-        let mut direct_boxes = self.app_matcher.match_windows(&slot.windows, fw, fh);
-
-        // 2. Optional static OS notification corner mask + live user-pinned mask zones.
-        if let Some(notif_rect) = self.config.notification_mask_rect {
-            if let Some(clamped) = notif_rect.clamp_to(fw, fh) {
-                direct_boxes.push(RedactionBox::new(
-                    clamped,
-                    DetectionCategory::NotificationRegion,
-                    1.0,
-                    DetectionSource::StaticRegion,
-                ));
-            }
-        }
-        if let Ok(pinned) = self.config.pinned_regions.read() {
-            for &rect in pinned.iter() {
-                if let Some(clamped) = rect.clamp_to(fw, fh) {
-                    direct_boxes.push(RedactionBox::new(
-                        clamped,
-                        DetectionCategory::PinnedZone,
-                        1.0,
-                        DetectionSource::StaticRegion,
-                    ));
-                }
+        // 1 & 2. Instant < 1 ms sensitive-app, notification, and pinned-zone blackouts:
+        //    Start from the exact snapshot taken in `submit_frame_inner` (so regions excluded
+        //    from OCR for this frame are ALWAYS masked on emit — zero intra-frame race), and
+        //    union any newly-added live masks so newly enabled shields take effect immediately.
+        let mut direct_boxes = slot.direct_boxes;
+        for live in self.compute_direct_boxes(slot.windows.as_deref(), fw, fh) {
+            if !direct_boxes
+                .iter()
+                .any(|b| b.rect == live.rect && b.category == live.category)
+            {
+                direct_boxes.push(live);
             }
         }
 
@@ -1391,28 +1796,36 @@ impl ZeroFlashPipeline {
         } else {
             0
         };
-        let tracked_ocr_boxes = if ocr_delta_y != 0 {
+        let mut sticky_input = Vec::new();
+        if ocr_delta_y != 0 {
             let slot_mask = &slot.dirty_mask;
             let acc_mask = &self.emitted_scroll_dirty_mask;
             let cols = slot.diff_cols;
             let rows = slot.diff_rows;
-            shift_boxes_vertically_if(&ocr_boxes, ocr_delta_y, fw, fh, |rect| {
+            let tracked = shift_boxes_vertically_if(&ocr_boxes, ocr_delta_y, fw, fh, |rect| {
                 rect_touches_dirty_mask(rect, slot_mask, cols, rows)
                     || rect_touches_dirty_mask(rect, acc_mask, cols, rows)
-            })
+            });
+            for b in tracked {
+                if matches!(
+                    b.source,
+                    DetectionSource::PatternOcr | DetectionSource::VisionPii
+                ) {
+                    sticky_input.push(b);
+                } else {
+                    direct_boxes.push(b);
+                }
+            }
         } else {
-            ocr_boxes
-        };
-
-        let mut sticky_input = Vec::new();
-        for b in tracked_ocr_boxes {
-            if matches!(
-                b.source,
-                DetectionSource::PatternOcr | DetectionSource::VisionPii
-            ) {
-                sticky_input.push(b);
-            } else {
-                direct_boxes.push(b);
+            for b in ocr_boxes.iter() {
+                if matches!(
+                    b.source,
+                    DetectionSource::PatternOcr | DetectionSource::VisionPii
+                ) {
+                    sticky_input.push(b.clone());
+                } else {
+                    direct_boxes.push(b.clone());
+                }
             }
         }
 
@@ -1429,16 +1842,33 @@ impl ZeroFlashPipeline {
         direct_boxes.extend(sticky_ocr_boxes);
         let final_boxes = merge_and_pad_boxes(&direct_boxes, 0, 0, fw, fh);
 
-        // 5. Render irreversible solid masks in place (< 0.5 ms).
-        RedactionRenderer::render_redactions(
-            &mut slot.frame,
-            &final_boxes,
-            &self.config.mask_style,
-        );
+        // 5. Render irreversible solid masks in place (< 0.5 ms) using live-mutable mask style.
+        let active_mask_style = self
+            .mask_style
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| self.config.mask_style.clone());
+        RedactionRenderer::render_redactions(&mut slot.frame, &final_boxes, &active_mask_style);
         self.last_frame_dims = Some((fw, fh, frame_id));
-        if self.config.fail_closed_prefer_last_safe
-            || self.panic_controller.mode() == PanicMode::FreezeSafeFrame
-        {
+
+        // Always keep `last_emitted_safe` warm for instant Freeze Screen hotkey transitions,
+        // skipping the 8-33 MB memcpy whenever a contiguous static frame has identical boxes & style.
+        let same_static_safe = self.last_safe_contiguous
+            && slot.dirty_tiles == 0
+            && self
+                .last_emitted_safe
+                .as_ref()
+                .is_some_and(|prev| prev.width() == fw && prev.height() == fh)
+            && self.last_safe_boxes == final_boxes
+            && self.last_safe_style.as_ref() == Some(&active_mask_style);
+
+        if same_static_safe {
+            if let Some(ref mut prev) = self.last_emitted_safe {
+                prev.reset_metadata(frame_id, now);
+            }
+        } else {
+            self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
             match self.last_emitted_safe {
                 Some(ref mut prev) if prev.width() == fw && prev.height() == fh => {
                     if prev.copy_from(&slot.frame).is_ok() {
@@ -1451,7 +1881,13 @@ impl ZeroFlashPipeline {
                     self.last_emitted_safe = Some(slot.frame.clone_frame());
                 }
             }
+            self.last_safe_boxes = final_boxes.clone();
+            self.last_safe_style = Some(active_mask_style);
         }
+        self.last_emitted_special = None;
+        self.last_safe_contiguous = true;
+
+        self.audit_counters.record_frame(&final_boxes, false);
 
         Some(OutputFrame {
             frame: slot.frame,
@@ -1464,6 +1900,7 @@ impl ZeroFlashPipeline {
                 dirty_tiles: slot.dirty_tiles,
                 total_tiles: slot.total_tiles,
                 retained_clean_boxes: final_boxes.len(),
+                render_epoch: self.render_epoch,
             },
             boxes: final_boxes,
         })
@@ -1498,55 +1935,98 @@ impl ZeroFlashPipeline {
         self.panic_controller.clone()
     }
 
-    fn build_fail_closed_frame(&self, fw: u32, fh: u32, frame_id: u64) -> Frame {
+    /// Returns a handle to the runtime-mutable mask style.
+    pub fn mask_style_handle(&self) -> Arc<RwLock<MaskStyle>> {
+        Arc::clone(&self.mask_style)
+    }
+
+    /// Returns a handle to the runtime-mutable OS notification mask region.
+    pub fn notification_mask_handle(&self) -> Arc<RwLock<Option<Rect>>> {
+        Arc::clone(&self.notification_mask)
+    }
+
+    /// Returns a handle to the atomic full-frame rescan trigger.
+    pub fn force_rescan_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.force_rescan)
+    }
+
+    /// Returns a handle to the runtime-mutable strict fail-closed window enumeration flag.
+    pub fn strict_window_fail_closed_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.strict_window_fail_closed)
+    }
+
+    /// Returns a handle to the lock-free session redaction audit counters.
+    pub fn audit_counters(&self) -> Arc<SessionAuditCounters> {
+        Arc::clone(&self.audit_counters)
+    }
+
+    fn clone_pooled(&self, src: &Frame, frame_id: u64) -> Frame {
+        let mut out = match self.frame_pool {
+            Some(ref pool) => pool
+                .clone_frame_pooled(src)
+                .unwrap_or_else(|_| src.clone_frame()),
+            None => src.clone_frame(),
+        };
+        out.reset_metadata(frame_id, Instant::now());
+        out
+    }
+
+    fn acquire_shield_frame(&mut self, fw: u32, fh: u32, frame_id: u64, is_panic: bool) -> Frame {
+        let w = fw.max(1);
+        let h = fh.max(1);
+        let needs_rebuild = match self.cached_shield {
+            Some((cw, ch, cp, _)) => cw != w || ch != h || cp != is_panic,
+            None => true,
+        };
+        if needs_rebuild {
+            let (headline, subtitle) = if is_panic {
+                ("DOBLUR PANIC SHIELD ACTIVE", "STREAM BLACKED OUT BY HOTKEY")
+            } else {
+                ("DOBLUR PRIVACY SHIELD ACTIVE", "RE-SYNCING...")
+            };
+            let rendered = RedactionEngine::make_shield_frame(w, h, frame_id, headline, subtitle);
+            self.cached_shield = Some((w, h, is_panic, rendered));
+        }
+        if let Some((_, _, _, ref cached)) = self.cached_shield {
+            self.clone_pooled(cached, frame_id)
+        } else {
+            RedactionEngine::make_shield_frame(
+                w,
+                h,
+                frame_id,
+                "DOBLUR PRIVACY SHIELD ACTIVE",
+                "RE-SYNCING...",
+            )
+        }
+    }
+
+    fn build_fail_closed_frame(&mut self, fw: u32, fh: u32, frame_id: u64) -> Frame {
         if self.config.fail_closed_prefer_last_safe {
             if let Some(ref safe) = self.last_emitted_safe {
                 if safe.width() == fw && safe.height() == fh {
-                    return safe.clone_frame();
+                    return self.clone_pooled(safe, frame_id);
                 }
             }
         }
-        RedactionEngine::make_shield_frame(
-            fw,
-            fh,
-            frame_id,
-            "DOBLUR PRIVACY SHIELD ACTIVE",
-            "RE-SYNCING...",
-        )
+        self.acquire_shield_frame(fw, fh, frame_id, false)
     }
 
-    fn immediate_panic_output(&self, fw: u32, fh: u32, frame_id: u64) -> OutputFrame {
-        let frame = if self.panic_controller.mode() == PanicMode::FreezeSafeFrame {
+    fn immediate_panic_output(&mut self, fw: u32, fh: u32, frame_id: u64) -> OutputFrame {
+        let mode = self.panic_controller.mode();
+        let frame = if mode == PanicMode::FreezeSafeFrame {
             if let Some(ref safe) = self.last_emitted_safe {
                 if safe.width() == fw && safe.height() == fh {
-                    safe.clone_frame()
+                    self.clone_pooled(safe, frame_id)
                 } else {
-                    RedactionEngine::make_shield_frame(
-                        fw,
-                        fh,
-                        frame_id,
-                        "DOBLUR PANIC SHIELD ACTIVE",
-                        "STREAM BLACKED OUT BY HOTKEY",
-                    )
+                    self.acquire_shield_frame(fw, fh, frame_id, true)
                 }
             } else {
-                RedactionEngine::make_shield_frame(
-                    fw,
-                    fh,
-                    frame_id,
-                    "DOBLUR PANIC SHIELD ACTIVE",
-                    "STREAM BLACKED OUT BY HOTKEY",
-                )
+                self.acquire_shield_frame(fw, fh, frame_id, true)
             }
         } else {
-            RedactionEngine::make_shield_frame(
-                fw,
-                fh,
-                frame_id,
-                "DOBLUR PANIC SHIELD ACTIVE",
-                "STREAM BLACKED OUT BY HOTKEY",
-            )
+            self.acquire_shield_frame(fw, fh, frame_id, true)
         };
+        let render_epoch = self.bump_special_render_epoch(false, true, Some(mode), fw, fh);
 
         OutputFrame {
             frame,
@@ -1559,10 +2039,26 @@ impl ZeroFlashPipeline {
                 dirty_tiles: 0,
                 total_tiles: 0,
                 retained_clean_boxes: 0,
+                render_epoch,
             },
             boxes: Vec::new(),
         }
     }
+}
+
+/// Returns `true` if `target` is completely enclosed by at least one rectangle in `covers`.
+#[inline]
+fn rect_fully_covered_by(target: &Rect, covers: &[Rect]) -> bool {
+    if target.is_empty() {
+        return true;
+    }
+    covers.iter().any(|c| {
+        !c.is_empty()
+            && c.x <= target.x
+            && c.y <= target.y
+            && c.right() >= target.right()
+            && c.bottom() >= target.bottom()
+    })
 }
 
 impl Drop for ZeroFlashPipeline {

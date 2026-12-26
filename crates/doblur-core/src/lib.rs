@@ -24,11 +24,11 @@ pub use pipeline::{
 pub use pool::FramePool;
 pub use renderer::RedactionRenderer;
 pub use scroll_tracker::{shift_boxes_vertically, shift_boxes_vertically_if, ScrollTracker};
-pub use sensitive_app::{SensitiveAppMatcher, DEFAULT_SENSITIVE_APPS};
+pub use sensitive_app::{normalize_for_match, SensitiveAppMatcher, DEFAULT_SENSITIVE_APPS};
 pub use tile_diff::{rect_touches_dirty_mask, DirtyTileMap, TileDiffEngine, TILE_SIZE};
 pub use types::{
-    DetectionCategory, DetectionSource, Frame, MaskStyle, OutputFrame, Rect, RedactionBox,
-    RedactionMetadata, VisibleWindow,
+    AuditSnapshot, DetectionCategory, DetectionSource, Frame, MaskStyle, OutputFrame, Rect,
+    RedactionBox, RedactionMetadata, SessionAuditCounters, VisibleWindow,
 };
 
 #[cfg(test)]
@@ -1478,5 +1478,1048 @@ mod tests {
         );
         assert_eq!(outputs[3].metadata.frame_id, 13);
         assert!(!outputs[3].metadata.fail_closed);
+    }
+
+    #[test]
+    fn frame_from_rgba_rejects_invalid_buffers_and_visible_window_redacts_debug_and_zeroizes() {
+        // Error paths: zero dimensions and undersized buffer must return Err without panicking.
+        let err_zero = Frame::from_rgba(0, 64, vec![0xAA; 128], 1);
+        assert!(matches!(err_zero, Err(CoreError::InvalidDimensions { .. })));
+
+        let err_short = Frame::from_rgba(16, 16, vec![0xBB; 32], 2);
+        assert!(matches!(
+            err_short,
+            Err(CoreError::BufferSizeMismatch {
+                expected: 1024,
+                actual: 32
+            })
+        ));
+
+        // Valid frame succeeds.
+        let ok_frame = Frame::from_rgba(8, 8, vec![0x11; 8 * 8 * 4], 3).unwrap();
+        assert_eq!(ok_frame.width(), 8);
+        assert_eq!(ok_frame.height(), 8);
+
+        // VisibleWindow Debug must NEVER print title or app_name text (only byte lengths).
+        let secret_title = "SuperSecretVaultToken-998877".to_string();
+        let secret_app = "PrivatePasswordApp".to_string();
+        let win = VisibleWindow {
+            title: secret_title.clone(),
+            app_name: secret_app.clone(),
+            rect: Rect::new(10, 20, 300, 200),
+            is_focused: true,
+        };
+        let dbg = format!("{win:?}");
+        assert!(
+            !dbg.contains(&secret_title),
+            "VisibleWindow Debug leaked title: {dbg}"
+        );
+        assert!(
+            !dbg.contains(&secret_app),
+            "VisibleWindow Debug leaked app_name: {dbg}"
+        );
+        assert!(dbg.contains(&format!("title_len: {}", secret_title.len())));
+        assert!(dbg.contains(&format!("app_name_len: {}", secret_app.len())));
+        assert!(dbg.contains("is_focused: true"));
+
+        // Verify Drop runs cleanly (and zeroizes internal strings without panicking).
+        drop(win);
+    }
+
+    #[test]
+    fn sensitive_app_matcher_defeats_unicode_bypass_and_fails_closed_on_missing_windows() {
+        let matcher = SensitiveAppMatcher::default();
+
+        // Zero-width space, soft hyphen, bidi override, fullwidth ASCII, and Cyrillic/Greek homoglyphs.
+        let obfuscated_cases = [
+            ("Incogn\u{200B}ito — Browser", "chrome"),
+            ("In\u{00AD}Private\u{202E}", "edge"),
+            ("Vault", "\u{0412}itwarden"), // Cyrillic uppercase В (U+0412)
+            ("1P\u{0430}ssword Vault", "helper"), // Cyrillic lowercase а (U+0430)
+            (
+                "Personal",
+                "\u{FF11}\u{FF30}\u{FF41}\u{FF53}\u{FF53}\u{FF57}\u{FF4F}\u{FF52}\u{FF44}",
+            ), // Fullwidth 1Password
+            ("Key\u{2060}ch\u{03B1}in Access", "macos"), // Word joiner + Greek alpha
+        ];
+
+        for (title, app_name) in obfuscated_cases {
+            let win = VisibleWindow {
+                title: title.to_string(),
+                app_name: app_name.to_string(),
+                rect: Rect::new(10, 10, 500, 400),
+                is_focused: true,
+            };
+            assert!(
+                matcher.is_sensitive(&win),
+                "obfuscated sensitive window bypassed matcher: title_len={}, app_len={}",
+                title.len(),
+                app_name.len()
+            );
+        }
+
+        // match_windows_checked(None, ...):
+        // 1. Blocklist-only + fail_closed_on_missing == false -> empty.
+        assert!(matcher
+            .match_windows_checked(None, 1920, 1080, false)
+            .is_empty());
+
+        // 2. Blocklist-only + fail_closed_on_missing == true -> full-frame SensitiveApp blackout.
+        let strict_res = matcher.match_windows_checked(None, 1920, 1080, true);
+        assert_eq!(strict_res.len(), 1);
+        assert_eq!(strict_res[0].category, DetectionCategory::SensitiveApp);
+        assert_eq!(strict_res[0].rect, Rect::new(0, 0, 1920, 1080));
+
+        // 3. Allowlist active + windows == None -> ALWAYS fails closed even if fail_closed_on_missing == false.
+        let allow_matcher = SensitiveAppMatcher::new(
+            DEFAULT_SENSITIVE_APPS.iter().map(|s| (*s).to_string()),
+            vec!["code".to_string()],
+        );
+        let allow_none = allow_matcher.match_windows_checked(None, 1280, 720, false);
+        assert_eq!(allow_none.len(), 1);
+        assert_eq!(allow_none[0].category, DetectionCategory::SensitiveApp);
+        assert_eq!(allow_none[0].rect, Rect::new(0, 0, 1280, 720));
+    }
+
+    #[test]
+    fn session_audit_counters_track_categories_frames_and_fail_closed_events() {
+        let counters = SessionAuditCounters::new();
+        assert_eq!(counters.snapshot().total_redactions, 0);
+        assert_eq!(counters.snapshot().frames_redacted, 0);
+        assert_eq!(counters.snapshot().fail_closed_events, 0);
+        assert!(counters.snapshot().counts.is_empty());
+
+        // Verify ALL covers every variant index uniquely.
+        for (idx, &cat) in DetectionCategory::ALL.iter().enumerate() {
+            assert_eq!(cat.index(), idx);
+        }
+
+        let boxes_frame1 = vec![
+            RedactionBox::new(
+                Rect::new(0, 0, 10, 10),
+                DetectionCategory::ApiKey,
+                0.99,
+                DetectionSource::PatternOcr,
+            ),
+            RedactionBox::new(
+                Rect::new(20, 0, 10, 10),
+                DetectionCategory::ApiKey,
+                0.95,
+                DetectionSource::PatternOcr,
+            ),
+            RedactionBox::new(
+                Rect::new(40, 0, 10, 10),
+                DetectionCategory::SensitiveApp,
+                1.0,
+                DetectionSource::WindowInspector,
+            ),
+        ];
+        counters.record_frame(&boxes_frame1, false);
+        // Clean frame does not increment frames_redacted or fail_closed_events.
+        counters.record_frame(&[], false);
+        // Fail-closed frame increments fail_closed_events.
+        counters.record_frame(&[], true);
+
+        let snap = counters.snapshot();
+        assert_eq!(snap.total_redactions, 3);
+        assert_eq!(snap.frames_redacted, 1);
+        assert_eq!(snap.fail_closed_events, 1);
+        assert_eq!(
+            snap.counts,
+            vec![
+                (DetectionCategory::ApiKey, 2),
+                (DetectionCategory::SensitiveApp, 1),
+            ]
+        );
+
+        counters.reset();
+        let reset_snap = counters.snapshot();
+        assert_eq!(reset_snap.total_redactions, 0);
+        assert_eq!(reset_snap.frames_redacted, 0);
+        assert_eq!(reset_snap.fail_closed_events, 0);
+        assert!(reset_snap.counts.is_empty());
+    }
+
+    #[test]
+    fn panic_controller_toggle_mode_and_pipeline_panic_drain_with_warm_freeze_frame() {
+        let ctrl = PanicController::new(PanicMode::Blackout);
+        assert!(!ctrl.is_active());
+        assert_eq!(ctrl.mode(), PanicMode::Blackout);
+
+        // Engage FreezeSafeFrame from inactive -> active in FreezeSafeFrame.
+        assert!(ctrl.toggle_mode(PanicMode::FreezeSafeFrame));
+        assert!(ctrl.is_active());
+        assert_eq!(ctrl.mode(), PanicMode::FreezeSafeFrame);
+
+        // Toggle Blackout while active in FreezeSafeFrame -> stays active, switches to Blackout!
+        assert!(ctrl.toggle_mode(PanicMode::Blackout));
+        assert!(ctrl.is_active());
+        assert_eq!(ctrl.mode(), PanicMode::Blackout);
+
+        // Toggle Blackout again while already active in Blackout -> disengages!
+        assert!(!ctrl.toggle_mode(PanicMode::Blackout));
+        assert!(!ctrl.is_active());
+
+        // engage_with_mode explicitly engages target mode.
+        ctrl.engage_with_mode(PanicMode::FreezeSafeFrame);
+        assert!(ctrl.is_active());
+        assert_eq!(ctrl.mode(), PanicMode::FreezeSafeFrame);
+        ctrl.set_active(false);
+
+        // Verify pipeline maintains warm `last_emitted_safe` even when started in Blackout mode,
+        // drains ring_buffer on Panic, and serves warm frozen frame when toggling FreezeSafeFrame!
+        let detector = Arc::new(StaticBoxDetector {
+            boxes: vec![RedactionBox::new(
+                Rect::new(20, 20, 60, 20),
+                DetectionCategory::ApiKey,
+                0.99,
+                DetectionSource::PatternOcr,
+            )],
+            delay: Duration::ZERO,
+            completed: Arc::new(AtomicBool::new(false)),
+        });
+        let config = PipelineConfig {
+            buffer_delay: Duration::from_millis(10),
+            detect_timeout: Duration::from_millis(300),
+            fail_closed_prefer_last_safe: false, // Even false, last_emitted_safe MUST stay warm!
+            mask_style: MaskStyle::Solid {
+                color: [12, 14, 18, 255],
+                corner_radius: 0,
+            },
+            ..PipelineConfig::default()
+        };
+        let panic_ctrl = PanicController::new(PanicMode::Blackout);
+        let pool = FramePool::new(8, 192, 128).unwrap();
+        let mut pipeline = ZeroFlashPipeline::start_with_pool(
+            detector,
+            config,
+            panic_ctrl.clone(),
+            Some(pool.clone()),
+        );
+
+        // Submit and emit safe Frame 1 (distinct blue background + masked API key).
+        let f1 = make_solid_frame(192, 128, [30, 80, 160, 255], 1);
+        pipeline.submit_frame(f1, Vec::new()).unwrap();
+        let out1 = pipeline
+            .recv_output_timeout(Duration::from_millis(300))
+            .expect("frame 1 should emit");
+        assert!(!out1.metadata.fail_closed);
+        assert_eq!(out1.frame.pixel_at(5, 5), Some([30, 80, 160, 255]));
+        assert_eq!(out1.frame.pixel_at(40, 30), Some([12, 14, 18, 255]));
+
+        // Audit counters recorded the redacted frame.
+        let audit = pipeline.audit_counters().snapshot();
+        assert_eq!(audit.frames_redacted, 1);
+        assert_eq!(audit.total_redactions, 1);
+
+        // Buffer two pending frames, then engage FreezeSafeFrame panic and submit another frame.
+        pipeline
+            .submit_frame(
+                make_solid_frame(192, 128, [250, 10, 10, 255], 2),
+                Vec::new(),
+            )
+            .unwrap();
+        pipeline
+            .submit_frame(
+                make_solid_frame(192, 128, [250, 10, 10, 255], 3),
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(pipeline.buffered_count() >= 2);
+
+        assert!(panic_ctrl.toggle_mode(PanicMode::FreezeSafeFrame));
+        // Submitting while panic is active must drain ring_buffer immediately and recycle frames.
+        pipeline
+            .submit_frame(
+                make_solid_frame(192, 128, [250, 10, 10, 255], 4),
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            pipeline.buffered_count(),
+            0,
+            "ring_buffer must be drained immediately while panic is active"
+        );
+
+        // Poll output during FreezeSafeFrame -> must serve warm safe Frame 1 (blue bg, masked key)!
+        let frozen = pipeline
+            .poll_output()
+            .expect("FreezeSafeFrame should emit immediately from warm last_emitted_safe");
+        assert!(frozen.metadata.panic_active);
+        assert_eq!(frozen.frame.pixel_at(5, 5), Some([30, 80, 160, 255]));
+        assert_eq!(frozen.frame.pixel_at(40, 30), Some([12, 14, 18, 255]));
+
+        // Switch to Blackout -> must emit Crimson Panic Shield (not blue Frame 1)!
+        assert!(panic_ctrl.toggle_mode(PanicMode::Blackout));
+        let blackout = pipeline
+            .poll_output()
+            .expect("Blackout should emit cached Privacy Shield");
+        assert!(blackout.metadata.panic_active);
+        assert_ne!(blackout.frame.pixel_at(5, 5), Some([30, 80, 160, 255]));
+    }
+
+    #[test]
+    fn diff_mask_only_matches_diff_and_detects_single_odd_scanline_stroke() {
+        let mut full_engine = TileDiffEngine::new();
+        let mut fast_engine = TileDiffEngine::new();
+
+        let f1 = make_solid_frame(256, 128, [40, 40, 40, 255], 1);
+        let d1 = full_engine.diff(&f1);
+        let (fast_dirty1, fast_total1, fast_mask1) = fast_engine.diff_mask_only(&f1);
+        assert_eq!(fast_dirty1, d1.dirty_count);
+        assert_eq!(fast_total1, d1.total_tiles);
+        assert_eq!(fast_mask1, d1.dirty_mask);
+        assert_eq!(fast_engine.grid_dims(), (d1.cols, d1.rows));
+
+        // Identical frame -> 0 dirty in both.
+        let f2 = make_solid_frame(256, 128, [40, 40, 40, 255], 2);
+        let d2 = full_engine.diff(&f2);
+        let (fast_dirty2, fast_total2, fast_mask2) = fast_engine.diff_mask_only(&f2);
+        assert_eq!(fast_dirty2, 0);
+        assert_eq!(fast_dirty2, d2.dirty_count);
+        assert_eq!(fast_total2, d2.total_tiles);
+        assert_eq!(fast_mask2, d2.dirty_mask);
+
+        // Mutate a 1px horizontal stroke on an ODD scanline (y = 3, x = 70..90 -> tile col=1, row=0).
+        let mut f3 = make_solid_frame(256, 128, [40, 40, 40, 255], 3);
+        for x in 70..90 {
+            f3.set_pixel(x, 3, [240, 240, 240, 255]);
+        }
+        let d3 = full_engine.diff(&f3);
+        let (fast_dirty3, fast_total3, fast_mask3) = fast_engine.diff_mask_only(&f3);
+        assert_eq!(
+            fast_dirty3, 1,
+            "1px odd-scanline horizontal stroke must be detected"
+        );
+        assert_eq!(fast_dirty3, d3.dirty_count);
+        assert_eq!(fast_total3, d3.total_tiles);
+        assert_eq!(fast_mask3, d3.dirty_mask);
+        assert!(fast_mask3[1]);
+    }
+
+    #[test]
+    fn pipeline_passes_exclusions_to_detector_and_honors_force_rescan_and_live_handles() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        struct ExclusionCapturingDetector {
+            calls: Arc<AtomicUsize>,
+            last_exclusions: Arc<Mutex<Vec<Rect>>>,
+        }
+
+        impl FrameDetector for ExclusionCapturingDetector {
+            fn detect(
+                &self,
+                _frame: &Frame,
+                _dirty_regions: &[Rect],
+                _windows: &[VisibleWindow],
+            ) -> Result<Vec<RedactionBox>, CoreError> {
+                Ok(Vec::new())
+            }
+
+            fn detect_with_exclusions(
+                &self,
+                _frame: &Frame,
+                _dirty_regions: &[Rect],
+                _windows: &[VisibleWindow],
+                excluded_rects: &[Rect],
+            ) -> Result<Vec<RedactionBox>, CoreError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut guard) = self.last_exclusions.lock() {
+                    *guard = excluded_rects.to_vec();
+                }
+                Ok(Vec::new())
+            }
+
+            fn name(&self) -> &str {
+                "exclusion-capturing"
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_exclusions = Arc::new(Mutex::new(Vec::new()));
+        let detector = Arc::new(ExclusionCapturingDetector {
+            calls: Arc::clone(&calls),
+            last_exclusions: Arc::clone(&last_exclusions),
+        });
+
+        let config = PipelineConfig {
+            buffer_delay: Duration::from_millis(10),
+            detect_timeout: Duration::from_millis(300),
+            strict_window_fail_closed: true,
+            ..PipelineConfig::default()
+        };
+        config
+            .pinned_regions
+            .write()
+            .unwrap()
+            .push(Rect::new(10, 10, 40, 20));
+
+        let mut pipeline = ZeroFlashPipeline::start(detector, config, PanicController::default());
+        let notif_handle = pipeline.notification_mask_handle();
+        *notif_handle.write().unwrap() = Some(Rect::new(150, 0, 50, 30));
+
+        let windows = vec![VisibleWindow {
+            title: "Bitwarden".to_string(),
+            app_name: "bitwarden".to_string(),
+            rect: Rect::new(60, 40, 80, 60),
+            is_focused: true,
+        }];
+
+        pipeline
+            .submit_frame_checked(
+                make_solid_frame(200, 120, [50, 50, 50, 255], 1),
+                Some(&windows),
+            )
+            .unwrap();
+        let out1 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 1 should emit");
+        assert!(!out1.metadata.fail_closed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let excl = last_exclusions.lock().unwrap().clone();
+        assert!(excl.contains(&Rect::new(60, 40, 80, 60))); // sensitive app
+        assert!(excl.contains(&Rect::new(150, 0, 50, 30))); // live notification mask
+        assert!(excl.contains(&Rect::new(10, 10, 40, 20))); // pinned region
+
+        // Static frame 2 with identical exclusions -> no new OCR call.
+        pipeline
+            .submit_frame_checked(
+                make_solid_frame(200, 120, [50, 50, 50, 255], 2),
+                Some(&windows),
+            )
+            .unwrap();
+        let _ = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 2 should emit");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Static frame 3 where Bitwarden disappears -> uncovered excluded region MUST rescan!
+        pipeline
+            .submit_frame_checked(make_solid_frame(200, 120, [50, 50, 50, 255], 3), Some(&[]))
+            .unwrap();
+        let _ = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 3 should emit after uncovering exclusion");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Static frame 4 with unchanged exclusions -> no new OCR call until force_rescan.
+        pipeline
+            .submit_frame_checked(make_solid_frame(200, 120, [50, 50, 50, 255], 4), Some(&[]))
+            .unwrap();
+        let _ = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 4 should emit");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Trigger force_rescan on an identical static frame -> must run detector again!
+        pipeline
+            .force_rescan_handle()
+            .store(true, Ordering::Release);
+        pipeline
+            .submit_frame_checked(make_solid_frame(200, 120, [50, 50, 50, 255], 5), Some(&[]))
+            .unwrap();
+        let _ = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 5 should emit after forced rescan");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Missing window list (`None`) with `strict_window_fail_closed = true` blacks out full frame.
+        pipeline
+            .submit_frame_checked(make_solid_frame(200, 120, [50, 50, 50, 255], 6), None)
+            .unwrap();
+        let out6 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 6 should emit with full-frame SensitiveApp blackout");
+        assert!(out6
+            .boxes
+            .iter()
+            .any(|b| b.category == DetectionCategory::SensitiveApp
+                && b.rect == Rect::new(0, 0, 200, 120)));
+
+        // Disabling `strict_window_fail_closed` live via handle lifts the full-frame blackout
+        // on the next frame and triggers a fresh scan of the uncovered frame.
+        pipeline
+            .strict_window_fail_closed_handle()
+            .store(false, Ordering::Release);
+        pipeline
+            .submit_frame_checked(make_solid_frame(200, 120, [50, 50, 50, 255], 7), None)
+            .unwrap();
+        let out7 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 7 should emit without full-frame SensitiveApp blackout");
+        assert!(!out7
+            .boxes
+            .iter()
+            .any(|b| b.category == DetectionCategory::SensitiveApp));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn renderer_rounded_border_has_no_corner_bleed_and_privacy_shield_accent_matches_mode() {
+        // 1. Rounded SolidLabel pill: outer corner (x=10, y=10) must remain background (no 90-degree border bleed),
+        //    interior must be solid fill, and 4x4 accent pip must be drawn to the left of the centered label.
+        let bg = [200, 210, 220, 255];
+        let mut frame = make_solid_frame(200, 80, bg, 1);
+        let pill = Rect::new(10, 10, 140, 32);
+        let style = MaskStyle::SolidLabel {
+            color: [18, 20, 28, 255],
+            text_color: [156, 168, 190, 255],
+            corner_radius: 8,
+            label: "[REDACTED]".to_string(),
+        };
+        RedactionRenderer::render_redactions(
+            &mut frame,
+            &[RedactionBox::new(
+                pill,
+                DetectionCategory::ApiKey,
+                1.0,
+                DetectionSource::PatternOcr,
+            )],
+            &style,
+        );
+        // Exact top-left corner pixel outside r=8 arc must stay untouched background (zero 90-degree bleed).
+        assert_eq!(frame.pixel_at(10, 10), Some(bg));
+        assert_eq!(frame.pixel_at(149, 10), Some(bg));
+        // Straight top border midpoint must have SolidLabel hairline border color [58, 68, 92, 255].
+        assert_eq!(frame.pixel_at(80, 10), Some([58, 68, 92, 255]));
+        // Interior away from label/pip must be opaque solid fill.
+        assert_eq!(frame.pixel_at(20, 26), Some([18, 20, 28, 255]));
+        // Verify violet accent pip [139, 92, 246, 255] is present inside the pill.
+        let mut pip_pixels = 0usize;
+        for y in 12..40 {
+            for x in 12..148 {
+                if frame.pixel_at(x, y) == Some([139, 92, 246, 255]) {
+                    pip_pixels += 1;
+                }
+            }
+        }
+        assert_eq!(
+            pip_pixels, 16,
+            "expected a crisp 4x4 accent pip (16 pixels)"
+        );
+
+        // 2. Privacy Shield: Violet accent for non-PANIC, Crimson accent for PANIC, deep slate background.
+        let mut privacy_frame = make_solid_frame(640, 360, [255, 0, 0, 255], 2);
+        RedactionRenderer::render_privacy_shield(
+            &mut privacy_frame,
+            "DOBLUR PRIVACY SHIELD ACTIVE",
+            "RE-SYNCING...",
+        );
+        assert_eq!(privacy_frame.pixel_at(0, 0), Some([10, 12, 18, 255]));
+        let has_violet = privacy_frame
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .contains(&[139, 92, 246, 255]);
+        assert!(
+            has_violet,
+            "non-panic privacy shield must render violet accent"
+        );
+
+        let mut panic_frame = make_solid_frame(640, 360, [255, 0, 0, 255], 3);
+        RedactionRenderer::render_privacy_shield(
+            &mut panic_frame,
+            "DOBLUR PANIC SHIELD ACTIVE",
+            "STREAM BLACKED OUT BY HOTKEY",
+        );
+        let has_crimson = panic_frame
+            .as_slice()
+            .as_chunks::<4>()
+            .0
+            .contains(&[239, 68, 68, 255]);
+        assert!(has_crimson, "panic shield must render crimson accent");
+    }
+
+    #[test]
+    fn unpinning_exclusion_on_static_screen_rescans_and_redacts_newly_revealed_secret() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ExclusionAwareSecretDetector {
+            secret_rect: Rect,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl FrameDetector for ExclusionAwareSecretDetector {
+            fn detect(
+                &self,
+                _frame: &Frame,
+                dirty_regions: &[Rect],
+                _windows: &[VisibleWindow],
+            ) -> Result<Vec<RedactionBox>, CoreError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if dirty_regions
+                    .iter()
+                    .any(|r| r.intersects(&self.secret_rect))
+                {
+                    Ok(vec![RedactionBox::new(
+                        self.secret_rect,
+                        DetectionCategory::ApiKey,
+                        0.99,
+                        DetectionSource::PatternOcr,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+
+            fn detect_with_exclusions(
+                &self,
+                _frame: &Frame,
+                dirty_regions: &[Rect],
+                _windows: &[VisibleWindow],
+                excluded_rects: &[Rect],
+            ) -> Result<Vec<RedactionBox>, CoreError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let covered = excluded_rects.iter().any(|e| {
+                    e.x <= self.secret_rect.x
+                        && e.y <= self.secret_rect.y
+                        && e.right() >= self.secret_rect.right()
+                        && e.bottom() >= self.secret_rect.bottom()
+                });
+                if covered {
+                    return Ok(Vec::new());
+                }
+                if dirty_regions
+                    .iter()
+                    .any(|r| r.intersects(&self.secret_rect))
+                {
+                    Ok(vec![RedactionBox::new(
+                        self.secret_rect,
+                        DetectionCategory::ApiKey,
+                        0.99,
+                        DetectionSource::PatternOcr,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+
+            fn name(&self) -> &str {
+                "exclusion-aware-secret"
+            }
+        }
+
+        let secret_rect = Rect::new(60, 40, 80, 20);
+        let pin_rect = Rect::new(50, 30, 100, 40);
+        let mask_color = [12, 14, 20, 255];
+
+        // Part A: RedactionEngine must invalidate excluded tiles so unpinning on an identical
+        // static screen rescans and redacts the secret immediately.
+        let eng_calls = Arc::new(AtomicUsize::new(0));
+        let eng_cfg = PipelineConfig {
+            mask_style: MaskStyle::Solid {
+                color: mask_color,
+                corner_radius: 0,
+            },
+            ..PipelineConfig::default()
+        };
+        eng_cfg.pinned_regions.write().unwrap().push(pin_rect);
+        let eng_pins = Arc::clone(&eng_cfg.pinned_regions);
+        let mut engine = RedactionEngine::new(
+            Arc::new(ExclusionAwareSecretDetector {
+                secret_rect,
+                calls: Arc::clone(&eng_calls),
+            }),
+            eng_cfg,
+            PanicController::default(),
+        );
+        let out_e1 = engine.process_frame(make_solid_frame(256, 128, [220, 40, 40, 255], 1), &[]);
+        assert!(out_e1
+            .boxes
+            .iter()
+            .any(|b| b.category == DetectionCategory::PinnedZone));
+        assert_eq!(out_e1.frame.pixel_at(80, 50), Some(mask_color));
+
+        // Unpin on a completely static screen!
+        eng_pins.write().unwrap().clear();
+        let out_e2 = engine.process_frame(make_solid_frame(256, 128, [220, 40, 40, 255], 2), &[]);
+        assert!(
+            out_e2
+                .boxes
+                .iter()
+                .any(|b| b.category == DetectionCategory::ApiKey),
+            "RedactionEngine must rescan newly unpinned tiles and redact secret: {:?}",
+            out_e2.boxes
+        );
+        assert_eq!(out_e2.frame.pixel_at(80, 50), Some(mask_color));
+        assert_eq!(eng_calls.load(Ordering::SeqCst), 2);
+
+        // Part B: ZeroFlashPipeline — verify BOTH intra-frame unpin safety AND post-unpin rescan.
+        let pipe_calls = Arc::new(AtomicUsize::new(0));
+        let pipe_cfg = PipelineConfig {
+            buffer_delay: Duration::from_millis(50),
+            detect_timeout: Duration::from_millis(300),
+            mask_style: MaskStyle::Solid {
+                color: mask_color,
+                corner_radius: 0,
+            },
+            ..PipelineConfig::default()
+        };
+        pipe_cfg.pinned_regions.write().unwrap().push(pin_rect);
+        let pipe_pins = Arc::clone(&pipe_cfg.pinned_regions);
+        let mut pipeline = ZeroFlashPipeline::start(
+            Arc::new(ExclusionAwareSecretDetector {
+                secret_rect,
+                calls: Arc::clone(&pipe_calls),
+            }),
+            pipe_cfg,
+            PanicController::default(),
+        );
+
+        // Frame 1 submitted while pinned zone covers secret.
+        pipeline
+            .submit_frame(make_solid_frame(256, 128, [220, 40, 40, 255], 1), vec![])
+            .unwrap();
+        // Wait for OCR worker to finish (with pin excluded) while Frame 1 is still in ring buffer,
+        // then unpin BEFORE Frame 1 emits (intra-frame race test!).
+        thread::sleep(Duration::from_millis(15));
+        pipe_pins.write().unwrap().clear();
+
+        let out1 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 1 must emit");
+        assert!(!out1.metadata.fail_closed);
+        assert!(
+            out1.boxes
+                .iter()
+                .any(|b| b.category == DetectionCategory::PinnedZone),
+            "frame 1 skipped OCR inside pinned zone so it MUST stay masked on emit"
+        );
+        assert_eq!(out1.frame.pixel_at(80, 50), Some(mask_color));
+
+        // Frame 2 submitted with IDENTICAL static pixels after unpin -> MUST trigger fresh OCR
+        // scan and redact the revealed secret as ApiKey!
+        pipeline
+            .submit_frame(make_solid_frame(256, 128, [220, 40, 40, 255], 2), vec![])
+            .unwrap();
+        let out2 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 2 must emit");
+        assert!(!out2.metadata.fail_closed);
+        assert!(
+            out2.boxes
+                .iter()
+                .any(|b| b.category == DetectionCategory::ApiKey),
+            "unpinning on static screen MUST rescan and redact revealed secret: {:?}",
+            out2.boxes
+        );
+        assert_eq!(out2.frame.pixel_at(80, 50), Some(mask_color));
+        assert_eq!(pipe_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn force_rescan_never_emits_stale_pre_rescan_boxes_on_buffered_slot() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct ToggleableRuleDetector {
+            rule_enabled: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl FrameDetector for ToggleableRuleDetector {
+            fn detect(
+                &self,
+                _frame: &Frame,
+                _dirty_regions: &[Rect],
+                _windows: &[VisibleWindow],
+            ) -> Result<Vec<RedactionBox>, CoreError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.rule_enabled.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(25));
+                    Ok(vec![RedactionBox::new(
+                        Rect::new(20, 20, 60, 20),
+                        DetectionCategory::ApiKey,
+                        0.99,
+                        DetectionSource::PatternOcr,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+
+            fn name(&self) -> &str {
+                "toggleable-rule-detector"
+            }
+        }
+
+        let rule_enabled = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let config = PipelineConfig {
+            buffer_delay: Duration::from_millis(60),
+            detect_timeout: Duration::from_millis(300),
+            ..PipelineConfig::default()
+        };
+        let mut pipeline = ZeroFlashPipeline::start(
+            Arc::new(ToggleableRuleDetector {
+                rule_enabled: Arc::clone(&rule_enabled),
+                calls: Arc::clone(&calls),
+            }),
+            config,
+            PanicController::default(),
+        );
+
+        // Submit frame 1 while rule is disabled; initial scan completes fast with 0 boxes
+        // while frame 1 is still held in the 60ms ring buffer.
+        pipeline
+            .submit_frame(make_solid_frame(200, 120, [40, 40, 40, 255], 1), vec![])
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Enable new secret rule and trigger force_rescan BEFORE frame 1 releases!
+        rule_enabled.store(true, Ordering::Release);
+        pipeline
+            .force_rescan_handle()
+            .store(true, Ordering::Release);
+
+        // First poll flushes the forced rescan with a fresh seq & epoch; frame 1 must NOT
+        // emit with stale 0 boxes!
+        assert!(pipeline.poll_output().is_none());
+
+        let out = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 1 must emit after forced rescan completes");
+        assert!(!out.metadata.fail_closed);
+        assert!(
+            out.boxes
+                .iter()
+                .any(|b| b.category == DetectionCategory::ApiKey),
+            "buffered slot emitted stale pre-rescan boxes instead of waiting for force_rescan!"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn render_epoch_tracks_static_mask_style_and_panic_mode_transitions_and_drains_ring() {
+        let detector = Arc::new(StaticBoxDetector {
+            boxes: vec![RedactionBox::new(
+                Rect::new(20, 20, 60, 20),
+                DetectionCategory::ApiKey,
+                0.99,
+                DetectionSource::PatternOcr,
+            )],
+            delay: Duration::ZERO,
+            completed: Arc::new(AtomicBool::new(false)),
+        });
+        let config = PipelineConfig {
+            buffer_delay: Duration::from_millis(15),
+            detect_timeout: Duration::from_millis(300),
+            mask_style: MaskStyle::Solid {
+                color: [18, 20, 28, 255],
+                corner_radius: 0,
+            },
+            ..PipelineConfig::default()
+        };
+        let panic_ctrl = PanicController::new(PanicMode::FreezeSafeFrame);
+        let mut pipeline = ZeroFlashPipeline::start(detector, config, panic_ctrl.clone());
+        let style_handle = pipeline.mask_style_handle();
+
+        // Frame 1 -> initial non-zero render_epoch.
+        pipeline
+            .submit_frame(make_solid_frame(200, 120, [80, 80, 80, 255], 1), vec![])
+            .unwrap();
+        let out1 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 1 should emit");
+        let epoch1 = out1.metadata.render_epoch;
+        assert!(epoch1 >= 1);
+
+        // Frame 2 (identical static screen, same boxes, same style) -> render_epoch stays constant!
+        pipeline
+            .submit_frame(make_solid_frame(200, 120, [80, 80, 80, 255], 2), vec![])
+            .unwrap();
+        let out2 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 2 should emit");
+        assert_eq!(out2.metadata.render_epoch, epoch1);
+
+        // Switch MaskStyle on a static screen -> render_epoch MUST bump!
+        *style_handle.write().unwrap() = MaskStyle::Solid {
+            color: [99, 10, 10, 255],
+            corner_radius: 4,
+        };
+        pipeline
+            .submit_frame(make_solid_frame(200, 120, [80, 80, 80, 255], 3), vec![])
+            .unwrap();
+        let out3 = pipeline
+            .recv_output_timeout(Duration::from_millis(400))
+            .expect("frame 3 should emit");
+        let epoch3 = out3.metadata.render_epoch;
+        assert!(
+            epoch3 > epoch1,
+            "switching MaskStyle on a static screen must bump render_epoch ({epoch3} > {epoch1})"
+        );
+
+        // Buffer two frames, then engage PanicMode::FreezeSafeFrame and call poll_output() directly
+        // (without submitting any new frame): ring buffer must drain completely and epoch must bump!
+        pipeline
+            .submit_frame(make_solid_frame(200, 120, [80, 80, 80, 255], 4), vec![])
+            .unwrap();
+        pipeline
+            .submit_frame(make_solid_frame(200, 120, [80, 80, 80, 255], 5), vec![])
+            .unwrap();
+        assert_eq!(pipeline.buffered_count(), 2);
+
+        panic_ctrl.engage_with_mode(PanicMode::FreezeSafeFrame);
+        let out_freeze = pipeline
+            .poll_output()
+            .expect("panic freeze should emit immediately");
+        assert!(out_freeze.metadata.panic_active);
+        assert_eq!(
+            pipeline.buffered_count(),
+            0,
+            "poll_output() during panic must drain all buffered frames"
+        );
+        let epoch_freeze = out_freeze.metadata.render_epoch;
+        assert!(epoch_freeze > epoch3);
+
+        // Repeated poll in same FreezeSafeFrame mode keeps render_epoch stable.
+        let out_freeze2 = pipeline
+            .poll_output()
+            .expect("repeated panic freeze should emit");
+        assert_eq!(out_freeze2.metadata.render_epoch, epoch_freeze);
+
+        // Transition FreezeSafeFrame -> Blackout MUST bump render_epoch!
+        panic_ctrl.set_mode(PanicMode::Blackout);
+        let out_blackout = pipeline
+            .poll_output()
+            .expect("panic blackout should emit immediately");
+        assert!(out_blackout.metadata.panic_active);
+        assert!(
+            out_blackout.metadata.render_epoch > epoch_freeze,
+            "FreezeSafeFrame -> Blackout must bump render_epoch ({} > {epoch_freeze})",
+            out_blackout.metadata.render_epoch
+        );
+    }
+
+    #[test]
+    fn pixelate_u32_max_terminates_and_unpadded_or_tiny_solid_boxes_have_opaque_corners() {
+        // 1. pixelate_rect with block_size = u32::MAX must terminate immediately without overflow.
+        let mut pix_frame = make_solid_frame(64, 48, [100, 150, 200, 255], 1);
+        let pix_box = RedactionBox::new(
+            Rect::new(8, 8, 32, 24),
+            DetectionCategory::ApiKey,
+            1.0,
+            DetectionSource::PatternOcr,
+        );
+        RedactionRenderer::render_redactions(
+            &mut pix_frame,
+            &[pix_box],
+            &MaskStyle::Pixelate {
+                block_size: u32::MAX,
+            },
+        );
+        assert_eq!(pix_frame.pixel_at(12, 12), Some([100, 150, 200, 255]));
+
+        // 2. Tiny 2x2 and 3x3 boxes with corner_radius = 8 must be 100% opaque solid fill.
+        let raw_secret = [255, 0, 0, 255];
+        let fill = [18, 20, 28, 255];
+        let mut tiny_frame = make_solid_frame(32, 32, raw_secret, 2);
+        let tiny_style = MaskStyle::Solid {
+            color: fill,
+            corner_radius: 8,
+        };
+        RedactionRenderer::render_redactions(
+            &mut tiny_frame,
+            &[
+                RedactionBox::new(
+                    Rect::new(4, 4, 2, 2),
+                    DetectionCategory::ApiKey,
+                    1.0,
+                    DetectionSource::PatternOcr,
+                ),
+                RedactionBox::new(
+                    Rect::new(12, 12, 3, 3),
+                    DetectionCategory::ApiKey,
+                    1.0,
+                    DetectionSource::PatternOcr,
+                ),
+            ],
+            &tiny_style,
+        );
+        for y in 4..6 {
+            for x in 4..6 {
+                assert_eq!(
+                    tiny_frame.pixel_at(x, y),
+                    Some(fill),
+                    "2x2 box pixel ({x},{y}) leaked raw background"
+                );
+            }
+        }
+        for y in 12..15 {
+            for x in 12..15 {
+                assert_eq!(
+                    tiny_frame.pixel_at(x, y),
+                    Some(fill),
+                    "3x3 box pixel ({x},{y}) leaked raw background"
+                );
+            }
+        }
+
+        // 3. Unpadded WindowInspector & StaticRegion boxes must render square corners (r = 0)
+        //    so ZERO corner pixels bleed on sensitive apps, pinned zones, or notification shields.
+        let mut unpadded_frame = make_solid_frame(160, 80, raw_secret, 3);
+        let rounded_label = MaskStyle::SolidLabel {
+            color: fill,
+            text_color: [156, 168, 190, 255],
+            corner_radius: 10,
+            label: "[REDACTED]".to_string(),
+        };
+        let win_rect = Rect::new(10, 10, 60, 40);
+        let pin_rect = Rect::new(80, 10, 60, 40);
+        RedactionRenderer::render_redactions(
+            &mut unpadded_frame,
+            &[
+                RedactionBox::new(
+                    win_rect,
+                    DetectionCategory::SensitiveApp,
+                    1.0,
+                    DetectionSource::WindowInspector,
+                ),
+                RedactionBox::new(
+                    pin_rect,
+                    DetectionCategory::PinnedZone,
+                    1.0,
+                    DetectionSource::StaticRegion,
+                ),
+            ],
+            &rounded_label,
+        );
+        for rect in [win_rect, pin_rect] {
+            for (cx, cy) in [
+                (rect.x as u32, rect.y as u32),
+                ((rect.right() - 1) as u32, rect.y as u32),
+                (rect.x as u32, (rect.bottom() - 1) as u32),
+                ((rect.right() - 1) as u32, (rect.bottom() - 1) as u32),
+            ] {
+                assert_ne!(
+                    unpadded_frame.pixel_at(cx, cy),
+                    Some(raw_secret),
+                    "unpadded box corner ({cx},{cy}) leaked raw secret pixels!"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rect_right_and_bottom_saturate_without_negative_wrap() {
+        let huge = Rect::new(10, 20, u32::MAX, u32::MAX);
+        assert_eq!(huge.right(), i32::MAX);
+        assert_eq!(huge.bottom(), i32::MAX);
+
+        let boundary = Rect::new(0, 0, (i32::MAX as u32) + 1, (i32::MAX as u32) + 1);
+        assert_eq!(boundary.right(), i32::MAX);
+        assert_eq!(boundary.bottom(), i32::MAX);
+
+        let neg_origin = Rect::new(-5, -10, u32::MAX, u32::MAX);
+        assert_eq!(neg_origin.right(), i32::MAX - 5);
+        assert_eq!(neg_origin.bottom(), i32::MAX - 10);
+
+        assert_eq!(
+            Rect::new(0, 0, u32::MAX, u32::MAX).clamp_to(1920, 1080),
+            Some(Rect::new(0, 0, 1920, 1080))
+        );
     }
 }

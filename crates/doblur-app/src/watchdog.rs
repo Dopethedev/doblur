@@ -12,8 +12,10 @@ use tracing::{info, warn};
 
 use crate::config::AppConfig;
 use crate::hotkey::GlobalPanicHotkey;
-use crate::session::{LiveSession, StartOptions};
+use crate::session::{format_audit_summary, LiveSession, StartOptions};
 use crate::tray::{TrayIndicator, TrayStatus};
+
+const WATCHDOG_WINDOW_ERR_LOG_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Default streaming / video-call apps that trigger Auto-Arm protection.
 pub const DEFAULT_AUTO_ARM_APPS: &[&str] = &[
@@ -180,9 +182,24 @@ pub fn run_auto_arm_watchdog(cfg: &AppConfig, opts: &StartOptions) -> Result<()>
 
     let mut active_session: Option<LiveSession> = None;
     let mut last_trigger_seen: Option<Instant> = None;
+    let mut last_window_err_log: Option<Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) {
-        let windows = inspector.visible_windows((0, 0)).unwrap_or_default();
+        let windows = match inspector.visible_windows((0, 0)) {
+            Ok(list) => list,
+            Err(err) => {
+                if last_window_err_log
+                    .is_none_or(|t| t.elapsed() >= WATCHDOG_WINDOW_ERR_LOG_COOLDOWN)
+                {
+                    warn!(
+                        error = %err,
+                        "Auto-Arm Watchdog failed to enumerate visible windows; falling back to process list"
+                    );
+                    last_window_err_log = Some(Instant::now());
+                }
+                Vec::new()
+            }
+        };
         let procs = list_running_process_names();
         let matched = find_active_trigger(&triggers_lower, &windows, &procs);
 
@@ -218,6 +235,7 @@ pub fn run_auto_arm_watchdog(cfg: &AppConfig, opts: &StartOptions) -> Result<()>
                     );
                     if let Some(mut sess) = active_session.take() {
                         sess.stop();
+                        println!("{}", format_audit_summary(&sess.audit_counters.snapshot()));
                     }
                     tray.set_status(TrayStatus::Standby);
                 }
@@ -245,6 +263,7 @@ pub fn run_auto_arm_watchdog(cfg: &AppConfig, opts: &StartOptions) -> Result<()>
     info!("shutdown signal received — stopping Auto-Arm Watchdog cleanly");
     if let Some(mut sess) = active_session.take() {
         sess.stop();
+        println!("{}", format_audit_summary(&sess.audit_counters.snapshot()));
     }
     Ok(())
 }

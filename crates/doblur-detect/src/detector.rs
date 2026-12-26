@@ -1,14 +1,17 @@
-use std::sync::Arc;
+use std::fmt::Write as _;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use doblur_core::{
     CoreError, DetectionCategory, DetectionSource, Frame, FrameDetector, Rect, RedactionBox,
     VisibleWindow,
 };
 
+use crate::error::DetectError;
 use crate::ocr::{OcrBackend, RecognizedLine};
 use crate::patterns::{
     has_mixed_char_classes, is_nontrivial_table_value, is_pem_base64_line, is_seed_word_list_line,
-    is_short_pem_tail_line, is_wrapped_secret_continuation, SecretClassifier, TextSpanMatch,
+    is_short_pem_tail_line, is_wrapped_secret_continuation, SecretClassifier, SecretRuleConfig,
+    TextSpanMatch,
 };
 use crate::vision::VisionPiiDetector;
 
@@ -17,7 +20,7 @@ use crate::vision::VisionPiiDetector;
 /// - Layer 2: Pure-Rust local OCR (`ocrs` or `BitmapOcrBackend`) scoped strictly to dirty regions
 /// - Layer 3: Optional local ONNX pixel-space Vision PII (`--features onnx-pii`)
 pub struct LayeredDetector {
-    classifier: SecretClassifier,
+    classifier: Arc<RwLock<SecretClassifier>>,
     ocr: Option<Arc<dyn OcrBackend>>,
     vision: Option<Arc<VisionPiiDetector>>,
 }
@@ -39,37 +42,126 @@ impl LayeredDetector {
         vision: Option<Arc<VisionPiiDetector>>,
     ) -> Self {
         Self {
-            classifier,
+            classifier: Arc::new(RwLock::new(classifier)),
             ocr,
             vision,
         }
     }
 
-    /// Borrow the underlying Layer 1 secret classifier.
-    pub fn classifier(&self) -> &SecretClassifier {
-        &self.classifier
+    /// Returns a handle to the live hot-swappable Layer 1 secret classifier lock.
+    pub fn classifier(&self) -> Arc<RwLock<SecretClassifier>> {
+        Arc::clone(&self.classifier)
+    }
+
+    fn read_classifier(&self) -> RwLockReadGuard<'_, SecretClassifier> {
+        match self.classifier.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Hot-swaps the active Layer 1 detection rules at runtime.
+    ///
+    /// Compiles the new [`SecretClassifier`] outside the write lock and swaps it in `< 1 µs`.
+    pub fn update_rules(&self, config: SecretRuleConfig) -> Result<(), DetectError> {
+        let compiled = SecretClassifier::new(config)?;
+        match self.classifier.write() {
+            Ok(mut guard) => *guard = compiled,
+            Err(poisoned) => *poisoned.into_inner() = compiled,
+        }
+        Ok(())
+    }
+
+    /// Scans `text` line-by-line with the live classifier, replacing every matched secret span
+    /// with `[REDACTED:<Category>]` and returning `(redacted_text, matched_categories)`.
+    ///
+    /// Never returns or logs raw matched secret substrings.
+    pub fn scan_text_redacted(&self, text: &str) -> (String, Vec<DetectionCategory>) {
+        if text.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let classifier = self.read_classifier();
+        let mut out = String::with_capacity(text.len());
+        let mut categories = Vec::new();
+        let mut pos = 0usize;
+
+        while pos < text.len() {
+            let line_end = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
+            let line_slice = &text[pos..line_end];
+            let (content, cr) = match line_slice.strip_suffix('\r') {
+                Some(stripped) => (stripped, "\r"),
+                None => (line_slice, ""),
+            };
+
+            let spans = classifier.scan_line(content);
+            let mut cursor = 0usize;
+            for span in spans {
+                if span.start_byte < cursor
+                    || span.end_byte > content.len()
+                    || span.start_byte >= span.end_byte
+                    || !content.is_char_boundary(span.start_byte)
+                    || !content.is_char_boundary(span.end_byte)
+                {
+                    continue;
+                }
+                out.push_str(&content[cursor..span.start_byte]);
+                let _ = write!(out, "[REDACTED:{:?}]", span.category);
+                categories.push(span.category);
+                cursor = span.end_byte;
+            }
+            out.push_str(&content[cursor..]);
+            out.push_str(cr);
+
+            if line_end < text.len() {
+                out.push('\n');
+                pos = line_end + 1;
+            } else {
+                break;
+            }
+        }
+
+        (out, categories)
     }
 
     /// Returns whether a local OCR backend is active.
     pub fn has_ocr(&self) -> bool {
         self.ocr.is_some()
     }
-}
 
-impl FrameDetector for LayeredDetector {
-    fn detect(
+    /// Runs multi-layer detection on `dirty_regions`, skipping any dirty tile or clustered scan
+    /// band that is completely covered by a rect in `excluded_rects` (such as already-blacked-out
+    /// sensitive apps like 1Password or pinned mask zones) so they are never fed into neural OCR.
+    pub fn detect_with_exclusions_impl(
         &self,
         frame: &Frame,
         dirty_regions: &[Rect],
         _windows: &[VisibleWindow],
+        excluded_rects: &[Rect],
     ) -> Result<Vec<RedactionBox>, CoreError> {
         let mut results = Vec::new();
         let fw = frame.width();
         let fh = frame.height();
 
+        let filtered_dirty: Vec<Rect> = if excluded_rects.is_empty() {
+            dirty_regions.to_vec()
+        } else {
+            dirty_regions
+                .iter()
+                .copied()
+                .filter(|r| !is_rect_fully_covered(r, excluded_rects))
+                .collect()
+        };
+
         // Cluster nearby dirty regions tightly so two small animations in opposite corners of
         // the screen NEVER collapse into a full 1080p bounding box!
-        let scan_regions = cluster_dirty_regions(dirty_regions, fw, fh);
+        let scan_regions: Vec<Rect> = cluster_dirty_regions(&filtered_dirty, fw, fh)
+            .into_iter()
+            .filter(|band| !is_rect_fully_covered(band, excluded_rects))
+            .collect();
+
+        if scan_regions.is_empty() {
+            return Ok(results);
+        }
 
         // Layer 2 (OCR) -> Layer 1 (Pattern/Entropy/Luhn/Custom + multi-line context pass)
         if let Some(ref ocr) = self.ocr {
@@ -97,6 +189,38 @@ impl FrameDetector for LayeredDetector {
 
         Ok(results)
     }
+}
+
+fn is_rect_fully_covered(inner: &Rect, excluded_rects: &[Rect]) -> bool {
+    excluded_rects.iter().any(|outer| {
+        outer.width > 0
+            && outer.height > 0
+            && outer.x <= inner.x
+            && outer.y <= inner.y
+            && outer.right() >= inner.right()
+            && outer.bottom() >= inner.bottom()
+    })
+}
+
+impl FrameDetector for LayeredDetector {
+    fn detect(
+        &self,
+        frame: &Frame,
+        dirty_regions: &[Rect],
+        windows: &[VisibleWindow],
+    ) -> Result<Vec<RedactionBox>, CoreError> {
+        self.detect_with_exclusions_impl(frame, dirty_regions, windows, &[])
+    }
+
+    fn detect_with_exclusions(
+        &self,
+        frame: &Frame,
+        dirty_regions: &[Rect],
+        windows: &[VisibleWindow],
+        excluded_rects: &[Rect],
+    ) -> Result<Vec<RedactionBox>, CoreError> {
+        self.detect_with_exclusions_impl(frame, dirty_regions, windows, excluded_rects)
+    }
 
     fn name(&self) -> &str {
         match &self.ocr {
@@ -118,6 +242,8 @@ impl LayeredDetector {
         if lines.is_empty() {
             return;
         }
+
+        let classifier = self.read_classifier();
 
         let rows = group_lines_into_reading_rows(lines);
         let ordered: Vec<usize> = rows.iter().flatten().copied().collect();
@@ -142,7 +268,7 @@ impl LayeredDetector {
             let line = &lines[line_idx];
             let (row_idx, col_idx) = ord_row_pos[ord_idx];
             // `line.text()` is backed by `Zeroizing<String>` and wiped on drop.
-            let spans = self.classifier.scan_line(line.text());
+            let spans = classifier.scan_line(line.text());
             for span in &spans {
                 if let Some(mut rect) =
                     line.span_to_rect(span.start_byte, span.end_byte, span.redact_to_line_end)
@@ -186,7 +312,7 @@ impl LayeredDetector {
             for pair in row.windows(2) {
                 let left_line = &lines[pair[0]];
                 let right_line = &lines[pair[1]];
-                if !self.classifier.is_table_secret_label(left_line.text()) {
+                if !classifier.is_table_secret_label(left_line.text()) {
                     continue;
                 }
                 if right_line.line_rect.x < left_line.line_rect.right().saturating_sub(4) {
@@ -229,7 +355,7 @@ impl LayeredDetector {
             let (row_idx, col_idx) = ord_row_pos[ord_idx];
 
             // 3a. PEM private key body masking
-            if self.classifier.is_pem_begin_line(text) {
+            if classifier.is_pem_begin_line(text) {
                 if !line_full_redacted[ord_idx] {
                     results.push(RedactionBox::new(
                         rect,
@@ -262,7 +388,7 @@ impl LayeredDetector {
                         if !gap_ok {
                             in_pem_body = false;
                             pem_prev_rect = None;
-                        } else if self.classifier.is_pem_end_line(text) {
+                        } else if classifier.is_pem_end_line(text) {
                             results.push(RedactionBox::new(
                                 rect,
                                 DetectionCategory::PrivateKey,
@@ -285,9 +411,7 @@ impl LayeredDetector {
                                         pem_max_right,
                                     )
                                 })
-                                .is_some_and(|&ni| {
-                                    self.classifier.is_pem_end_line(lines[ni].text())
-                                });
+                                .is_some_and(|&ni| classifier.is_pem_end_line(lines[ni].text()));
                             if is_pem_base64_line(text)
                                 || (next_is_pem_end && is_short_pem_tail_line(text))
                             {
@@ -349,7 +473,7 @@ impl LayeredDetector {
                 }
             }
 
-            if self.classifier.is_seed_header_line(text) {
+            if classifier.is_seed_header_line(text) {
                 seed_remaining = 4;
                 seed_prev_rect = Some(rect);
                 seed_anchor_x = content_start_x(line);

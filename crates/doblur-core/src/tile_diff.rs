@@ -31,6 +31,7 @@ pub struct TileDiffEngine {
     cols: usize,
     rows: usize,
     prev_hashes: Vec<u64>,
+    prev_valid: Vec<bool>,
     cached_boxes: Vec<RedactionBox>,
 }
 
@@ -49,6 +50,7 @@ impl TileDiffEngine {
             cols: 0,
             rows: 0,
             prev_hashes: Vec::new(),
+            prev_valid: Vec::new(),
             cached_boxes: Vec::new(),
         }
     }
@@ -57,19 +59,78 @@ impl TileDiffEngine {
     /// while preserving previously observed frame dimensions.
     pub fn reset(&mut self) {
         self.prev_hashes.clear();
+        self.prev_valid.clear();
         self.cached_boxes.clear();
     }
 
-    /// Compares `frame` against the previous frame's tile hashes and updates internal hashes.
-    pub fn diff(&mut self, frame: &Frame) -> DirtyTileMap {
+    /// Invalidates every tile intersecting any rectangle in `rects` (and clears cached boxes
+    /// touching those tiles or rectangles) so the next `diff` / `diff_mask_only` ALWAYS marks
+    /// them dirty even if pixel bytes have not changed (e.g., when an OCR exclusion disappears).
+    pub fn invalidate_rects(&mut self, rects: &[Rect]) {
+        if rects.is_empty() {
+            return;
+        }
+
+        let total_tiles = self.cols.saturating_mul(self.rows);
+        if total_tiles > 0 && self.prev_valid.len() == total_tiles {
+            for rect in rects {
+                let Some(clamped) = rect.clamp_to(self.width, self.height) else {
+                    continue;
+                };
+                let min_col = (clamped.x.max(0) as u32 / TILE_SIZE) as usize;
+                let min_row = (clamped.y.max(0) as u32 / TILE_SIZE) as usize;
+                let max_x = clamped.right().saturating_sub(1).max(0) as u32;
+                let max_y = clamped.bottom().saturating_sub(1).max(0) as u32;
+                let max_col = ((max_x / TILE_SIZE) as usize).min(self.cols.saturating_sub(1));
+                let max_row = ((max_y / TILE_SIZE) as usize).min(self.rows.saturating_sub(1));
+
+                for row in min_row..=max_row {
+                    for col in min_col..=max_col {
+                        let idx = row * self.cols + col;
+                        if let Some(valid) = self.prev_valid.get_mut(idx) {
+                            *valid = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.cached_boxes.is_empty() {
+            let cols = self.cols;
+            let rows = self.rows;
+            let prev_valid = &self.prev_valid;
+            self.cached_boxes.retain(|b| {
+                if rects.iter().any(|r| !r.is_empty() && b.rect.intersects(r)) {
+                    return false;
+                }
+                if total_tiles > 0 && prev_valid.len() == total_tiles {
+                    return !rect_touches_invalid_tile(&b.rect, prev_valid, cols, rows);
+                }
+                true
+            });
+        }
+    }
+
+    /// Returns the most recently observed tile grid dimensions `(cols, rows)`.
+    #[inline]
+    pub fn grid_dims(&self) -> (usize, usize) {
+        (self.cols, self.rows)
+    }
+
+    /// Compares `frame` against the previous frame's tile hashes, returning
+    /// `(dirty_count, total_tiles, dirty_mask)` without allocating `dirty_rects`
+    /// or running `coalesce_dirty_tiles` (ideal for the 60 FPS ingress hot path).
+    pub fn diff_mask_only(&mut self, frame: &Frame) -> (usize, usize, Vec<bool>) {
         let width = frame.width();
         let height = frame.height();
         let cols = (width.div_ceil(TILE_SIZE)) as usize;
         let rows = (height.div_ceil(TILE_SIZE)) as usize;
         let total_tiles = cols * rows;
 
-        let full_reset =
-            self.width != width || self.height != height || self.prev_hashes.len() != total_tiles;
+        let full_reset = self.width != width
+            || self.height != height
+            || self.prev_hashes.len() != total_tiles
+            || self.prev_valid.len() != total_tiles;
 
         if full_reset {
             self.width = width;
@@ -77,11 +138,11 @@ impl TileDiffEngine {
             self.cols = cols;
             self.rows = rows;
             self.prev_hashes = vec![0u64; total_tiles];
+            self.prev_valid = vec![false; total_tiles];
             self.cached_boxes.clear();
         }
 
         let mut dirty_mask = vec![false; total_tiles];
-        let mut dirty_rects = Vec::new();
         let mut dirty_count = 0usize;
 
         for row in 0..rows {
@@ -93,10 +154,34 @@ impl TileDiffEngine {
                 let idx = row * cols + col;
                 let hash = hash_tile(frame, x0, y0, tile_w, tile_h);
 
-                if full_reset || self.prev_hashes[idx] != hash {
+                if full_reset || !self.prev_valid[idx] || self.prev_hashes[idx] != hash {
                     self.prev_hashes[idx] = hash;
+                    self.prev_valid[idx] = true;
                     dirty_mask[idx] = true;
                     dirty_count += 1;
+                }
+            }
+        }
+
+        (dirty_count, total_tiles, dirty_mask)
+    }
+
+    /// Compares `frame` against the previous frame's tile hashes and updates internal hashes.
+    pub fn diff(&mut self, frame: &Frame) -> DirtyTileMap {
+        let width = frame.width();
+        let height = frame.height();
+        let (dirty_count, total_tiles, dirty_mask) = self.diff_mask_only(frame);
+        let cols = self.cols;
+        let rows = self.rows;
+
+        let mut dirty_rects = Vec::with_capacity(dirty_count);
+        for row in 0..rows {
+            let y0 = (row as u32) * TILE_SIZE;
+            let tile_h = TILE_SIZE.min(height.saturating_sub(y0));
+            for col in 0..cols {
+                if dirty_mask[row * cols + col] {
+                    let x0 = (col as u32) * TILE_SIZE;
+                    let tile_w = TILE_SIZE.min(width.saturating_sub(x0));
                     dirty_rects.push(Rect::new(x0 as i32, y0 as i32, tile_w, tile_h));
                 }
             }
@@ -162,7 +247,7 @@ fn hash_tile(frame: &Frame, x0: u32, y0: u32, tile_w: u32, tile_h: u32) -> u64 {
 
     let mut hash = FNV_OFFSET ^ ((tile_w as u64) << 32) ^ (tile_h as u64);
 
-    for dy in (0..(tile_h as usize)).step_by(2) {
+    for dy in 0..(tile_h as usize) {
         let row_start = ((y0 as usize) + dy) * stride + x_byte;
         let row_end = row_start + row_bytes;
         if row_end > data.len() {
@@ -187,6 +272,30 @@ fn hash_tile(frame: &Frame, x0: u32, y0: u32, tile_w: u32, tile_h: u32) -> u64 {
 /// Checks whether `rect` intersects any tile marked dirty in `diff`.
 fn rect_touches_dirty_tile(rect: &Rect, diff: &DirtyTileMap) -> bool {
     rect_touches_dirty_mask(rect, &diff.dirty_mask, diff.cols, diff.rows)
+}
+
+/// Checks whether `rect` intersects any invalidated tile (`!prev_valid[idx]`).
+fn rect_touches_invalid_tile(rect: &Rect, prev_valid: &[bool], cols: usize, rows: usize) -> bool {
+    if rect.is_empty() || cols == 0 || rows == 0 || prev_valid.is_empty() {
+        return false;
+    }
+    let min_col = (rect.x.max(0) as u32 / TILE_SIZE) as usize;
+    let min_row = (rect.y.max(0) as u32 / TILE_SIZE) as usize;
+    let max_x = rect.right().saturating_sub(1).max(0) as u32;
+    let max_y = rect.bottom().saturating_sub(1).max(0) as u32;
+    let max_col = ((max_x / TILE_SIZE) as usize).min(cols.saturating_sub(1));
+    let max_row = ((max_y / TILE_SIZE) as usize).min(rows.saturating_sub(1));
+
+    for row in min_row..=max_row {
+        for col in min_col..=max_col {
+            if let Some(&is_valid) = prev_valid.get(row * cols + col) {
+                if !is_valid {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Checks whether `rect` intersects any dirty tile in a flat `(cols x rows)` tile mask.
